@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8" ?>
+﻿<?xml version="1.0" encoding="utf-8" ?>
 <LanguageData>
 	<RTDC_ModName>RimTalk DynamicColors 边缘世谭-言出多彩</RTDC_ModName>
 	<RTDC_SettingsTitle>RimTalk DynamicColors 边缘世谭-言出多彩</RTDC_SettingsTitle>
@@ -101,4 +101,16 @@
 	<RTDC_ModVersionLabel>RimTalk DynamicColors v{0}</RTDC_ModVersionLabel>
 	<RTDC_ShowDirectionalArrowVertical>纵向箭头布局</RTDC_ShowDirectionalArrowVertical>
 	<RTDC_ShowDirectionalArrowVerticalDesc>当上方主指向箭头开启时，将人名纵向排列显示为 [A-&gt; 换行 B]，避免长名字侵占对话宽度；关闭则用单行 [A -&gt; B]。仅当主箭头开关开启时本项才可见。</RTDC_ShowDirectionalArrowVerticalDesc>
+	<!-- v1.2.04: 设置页分页签 -->
+	<RTDC_Tab_Overview>总览</RTDC_Tab_Overview>
+	<RTDC_Tab_OverviewDesc>最常用的开关都在这里：主开关、染色、气泡支持</RTDC_Tab_OverviewDesc>
+	<RTDC_Tab_OverviewCore>核心功能</RTDC_Tab_OverviewCore>
+	<RTDC_Tab_Display>显示布局</RTDC_Tab_Display>
+	<RTDC_Tab_DisplayDesc>指向箭头、关系徽章、悬挂缩进等排版选项</RTDC_Tab_DisplayDesc>
+	<RTDC_Display_ArrowSection>指向箭头与徽章</RTDC_Display_ArrowSection>
+	<RTDC_Display_IndentSection>悬挂缩进</RTDC_Display_IndentSection>
+	<RTDC_Tab_Colors>颜色样式</RTDC_Tab_Colors>
+	<RTDC_Tab_ColorsDesc>颜色规则、动作/颜文字染色、彩虹特效、符号样式</RTDC_Tab_ColorsDesc>
+	<RTDC_Tab_Data>数据管理</RTDC_Tab_Data>
+	<RTDC_Tab_DataDesc>自定义名字与关键词列表，导入/清空数据</RTDC_Tab_DataDesc>
 </LanguageData>

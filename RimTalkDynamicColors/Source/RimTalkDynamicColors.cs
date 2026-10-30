@@ -307,11 +307,64 @@ public bool showDirectionalArrow = true;
         public static Pawn CurrentProcessingPawn = null;
         public static Pawn CurrentRecipientPawn = null;
         public static Harmony harmony;
-        public static string VersionString = "1.2.03";
+        public static string VersionString = "1.2.07";
 
         // ===== 版本事件记录 (仅源码记录，不参与编译/部署/git) =====
         // 2026-09-04: v1.2.03 成功上传 Steam 创意工坊
         //   事件: 修复横向 [A->B] 在 RimTalk 关闭"显示目标名称"时箭头消失/目标名不可点击
+        //
+        // 2026-10-31: v1.2.07 开发（玩家反馈：粗体目标名被对话文字叠压）
+        //   现象: 玩家截图显示 B（目标名）为彩色粗体且被对话文字压住；A、B 名字越长越明显；
+        //         玩家在设置里开关若干功能后暂时恢复正常
+        //   根因（缺陷 C）: Verse.Text.CalcSize 会 StripTags() 并按常规字重测量，而名字带 <b>
+        //     标签以粗体渲染——粗体字宽更大，NameWidth 系统性偏小，而 RimTalk 把对话起点固定
+        //     在 NameWidth+5 → 粗体名字尾巴被对话文字压住（误差随字数增长）
+        //   修复:
+        //     1) 新增 MeasureTextWidth(text, bold)：临时 CurFontStyle.fontStyle = Bold 测量、
+        //        finally 还原；同步处与自绘处统一使用；段宽安全余量统一 2px
+        //     2) 缺陷 A: 宽度同步移出 enableRimTalkNameColoring（染色关闭仍画箭头时必须加宽）
+        //     3) 缺陷 B: 独白/未匹配行 NameWidth 加 "[" + 完整名字 + "]" 下限
+        //     4) 缺陷 D: 字符串嗅探守卫（PawnName 含标签即跳过）改为仅 LEGACY 模式生效——
+        //        此前任何外部写入标签的 PawnName 会让该行永久跳过宽度同步，直到 RimTalk
+        //        重建缓存（这正是"开关一下就好"的机制）
+        //
+        // 2026-10-25: v1.2.06 开发（玩家反馈 "0555FFF" 泄漏 + 粗体遗漏）
+        //   1) 修复: 玩家报告"有bug显示0555FFF"——根因双源:
+        //      a) AI 模型偶尔在回复中回显残缺富文本标签（如 "<color=#0555FF" 无 '>' 收尾）
+        //      b) RimTalk v1.4.4 SpeechBubble.PreWrapText 逐字符断行且完全无视标签，会在标签
+        //         中间插入换行，Unity 解析失败后把十六进制码当明文渲染出来
+        //      修复: 新增 SanitizeBrokenTags()（清残缺标签/孤立hex碎片/畸形color标签）+
+        //      Harmony Prefix SpeechBubble.ComputeDimensions(float)（断行前先剥离 Text 里全部
+        //      标签，让 PreWrapText 永远处理纯文本；我们的染色在 WrappedText 上、不受影响）
+        //      + overlay 染色入口二次清洗。双版本安全: 工坊 RimTalk 1.6/1.7 同 DLL，
+        //      ComputeDimensions(Single) 签名两版本一致（已反编译核实）
+        //   2) 修复: 名字粗体勾选后 overlay 里说话者 A 不加粗（目标 B 正常）——
+        //      isSpeakerBold 取出后未使用；三处 SpeakerLabel/PawnName 写入点全部补上 <b> 包裹
+        //
+        // 2026-10-23: v1.2.05 开发（玩家反馈回归修复）
+        //   现象: 玩家反馈"更新后 overlay 里 [A -> B] 箭头永久开启；设置里关闭后文字与箭头重叠，
+        //         开关一次暂时恢复，但新对话出现后复发。记录窗正常，仅 overlay 异常"
+        //   根因: v1.2.04 重构引入回归——
+        //     1) FrameDirections 发布块无条件写入接收者信息（不看 showDirectionalArrow 开关）
+        //     2) DrawParticipants 消费方查到映射即画 [A -> B]；showDirectionalArrow 只决定横/竖排
+        //        （关=横排画箭头，开=可能竖排——横竖都画！）
+        //     而箭头关闭时名字染色分支按 [A] 宽度预留 NameWidth → 自绘的箭头+目标名超出
+        //     NameWidth → RimTalk 对话文本矩形压在箭头上 → 重叠
+        //   修复: 发布方+消费方双端都检查 showDirectionalArrow；关闭时 dir=null 走独白自绘路径
+        //     （彩色 [A] + WordWrap 修复保留），NameWidth 与实际绘制内容重新一致
+        //
+        // 2026-10-23: v1.2.04（适配 RimTalk v1.4.4）
+        //   1) 修复: RimTalk v1.4.4 移除 overlay 缓存的 TargetLabel/DirectionWidth/TargetWidth/TargetName
+        //      （UpdateAndRecalculateCache 无条件置空，DrawParticipants 只画 [A]），导致指向箭头
+        //      [A -> B] 全部消失。改为 FrameDirections 每帧映射 + 我们自己绘制 [A -> B]
+        //      （数据源: SessionHistory 一手记录，RawDialogue 四级匹配已验证）
+        //   2) 修复: 名字列宽度测量错配（缓存构建时字体 vs 渲染字体不一致 + 旧宽度残留）
+        //      导致"艾莉/维斯卡被截断折叠到下一行、只剩一个字"。改为绘制前无条件净文本重测
+        //   3) 修复: 模组设置页底部"数据管理/自定义名字"区段被裁掉（viewRect 固定 1350f
+        //      + Listing 自动换列把区段移出视野）。改为动态累计内容高度 + maxOneColumn
+        //   4) 修复: CJK 名字在精确贴合矩形下被 wordWrap 折行（"[慕尼" / "]"换行 / 名字末字掉行）。
+        //      自绘段统一 Text.WordWrap=false + 段宽安全余量；独白行接管自绘
+        //   5) 移除 [RTDC DIAG] 临时诊断日志
         //
         // 2026-09-17: [决策记录] 经评估，决定不新增 AI 内容识别（维持现状）
         //   背景: 玩家反馈的三个边缘问题——
@@ -344,6 +397,7 @@ public bool showDirectionalArrow = true;
         public static bool hasBubblesMod = false;
 
         private Vector2 mainScrollPosition = Vector2.zero;
+        private float _settingsContentHeight = 1350f;
         public static Vector2 logViewerScrollPos = Vector2.zero;
 
         private Vector2 nameListScrollPos = Vector2.zero;
@@ -364,6 +418,82 @@ public bool showDirectionalArrow = true;
         private static Dictionary<string, Pawn> _nameToPawnCache = new Dictionary<string, Pawn>();
 
         internal static readonly Regex RichTagRegex = new Regex("<.*?>", RegexOptions.Compiled);
+
+        // ===== v1.2.07: BOLD-AWARE NAME WIDTH MEASUREMENT =====
+        // Root cause of "dialogue text presses onto the bold name" (player report with screenshot):
+        // Verse.Text.CalcSize does text.StripTags() and measures at the CURRENT font style's weight,
+        // so a name we render with a <b> tag measures as the REGULAR weight while it RENDERS bold.
+        // Bold glyphs are wider -> NameWidth ends up too small -> RimTalk's dialogue rect (which
+        // starts at NameWidth + 5) lands on the bold target name tail. The error grows with name
+        // length, exactly matching "more obvious when A/B names are long".
+        // Fix: measure with the SAME style instance the renderer uses, temporarily switched to
+        // FontStyle.Bold (this is the same pattern RimTalk itself uses for fontSize juggling).
+        public static float MeasureTextWidth(string text, bool bold)
+        {
+            if (string.IsNullOrEmpty(text)) return 0f;
+            if (!bold) return Text.CalcSize(text).x;
+            GUIStyle style = null;
+            FontStyle prevStyle = FontStyle.Normal;
+            try
+            {
+                style = Text.CurFontStyle;
+                prevStyle = style.fontStyle;
+                style.fontStyle = FontStyle.Bold;
+                return style.CalcSize(new GUIContent(text)).x;
+            }
+            catch
+            {
+                return Text.CalcSize(text).x;
+            }
+            finally
+            {
+                if (style != null) style.fontStyle = prevStyle;
+            }
+        }
+
+        // Width of "[", "]" and " -> " with the same safety pad we give every segment.
+        public const float SegmentSafetyPad = 2f;
+
+        // v1.2.06: AI models sometimes echo partial/broken rich-text tags into their reply (e.g.
+        // "<color=#0555FF" with no '>', or a lone "0555FFF>" fragment). RimTalk's bubble wrapper
+        // (SpeechBubble.PreWrapText) measures char-by-char and is TAG-BLIND, so it can also split a
+        // tag in half; Unity then fails to parse the tag and renders its hex as visible text
+        // (player report: "有bug显示0555FFF"). These regexes clean every broken shape.
+        internal static readonly Regex UnclosedTagRegex = new Regex("<[a-zA-Z/][^>]*$", RegexOptions.Compiled);          // dangling "<color=#0555FF" at end (no '>')
+        internal static readonly Regex OrphanCloseRegex = new Regex("(?:^|[^<0-9A-Fa-f])?>?(?:[0-9A-Fa-f]{4,12})?>", RegexOptions.Compiled); // lone "0555FFF>" without '<'
+        internal static readonly Regex MalformedColorHexRegex = new Regex("</?color\\s*=\\s*#?[0-9A-Fa-f]{0,5}(?![0-9A-Fa-f])[^>]*>", RegexOptions.Compiled); // <color=#0555F> (5 hex)
+        internal static readonly Regex HexRunRegex = new Regex("(?<![0-9A-Fa-f<])[0-9A-Fa-f]{6,8}(?![0-9A-Fa-f])", RegexOptions.Compiled); // bare 6-8 hex run (inside<> handled above)
+
+        /// <summary>
+        /// v1.2.06: strip AI-echoed/broken rich-text garbage that would leak as visible "0555FFF"-style text.
+        /// Only removes BROKEN tags and bare hex runs; well-formed tags (&lt;color=#AABBCC&gt;, &lt;b&gt;...) are kept.
+        /// </summary>
+        public static string SanitizeBrokenTags(string input)
+        {
+            if (string.IsNullOrEmpty(input) || input.IndexOf('<') < 0 && !HasBareHexRun(input)) return input;
+            string result = input;
+            // 1) malformed color tags (hex length != 6/8): <color=#0555F>, <color=0555FFFA>, <color=#ZZZZZZ>
+            result = MalformedColorHexRegex.Replace(result, "");
+            // 2) dangling unclosed tag tail: "...<color=#0555FF" (no '>' anywhere after '<')
+            result = UnclosedTagRegex.Replace(result, "");
+            // 3) orphan closing fragment: "0555FFF>" with no opening '<' — turn into nothing (keep the '>' only if it ends a valid tag, which step 2/1 already ensured not)
+            result = OrphanCloseRegex.Replace(result, m =>
+            {
+                // keep any captured non-hex prefix chars (like punctuation), drop the hex fragment + '>'
+                string v = m.Value;
+                int gt = v.IndexOf('>');
+                return v.Length > gt + 1 ? v.Substring(gt + 1) : "";
+            });
+            // 4) bare 6-8 char hex runs NOT inside a tag (e.g. "leaked 0555FFF text") — these are
+            //    what Unity already failed to parse; remove them so they can't render.
+            result = HexRunRegex.Replace(result, "");
+            return result;
+        }
+
+        private static bool HasBareHexRun(string s)
+        {
+            return HexRunRegex.IsMatch(s);
+        }
 
         private static Dictionary<string, RainbowCacheEntry> _rainbowCache = new Dictionary<string, RainbowCacheEntry>();
         private const float RainbowCacheUpdateInterval = 0.05f;
@@ -490,6 +620,25 @@ public bool showDirectionalArrow = true;
                     {
                         harmony.Patch(drawBubblesMethod,
                             prefix: new HarmonyMethod(typeof(Patch_RimTalkSpeechBubbleDrawer), nameof(Patch_RimTalkSpeechBubbleDrawer.Prefix)));
+                    }
+                }
+
+                // v1.2.06 "0555FFF" fix: SpeechBubble.ComputeDimensions(float) feeds the RAW Text
+                // (which may contain AI-echoed/broken rich tags) into the tag-blind PreWrapText
+                // char-by-char wrapper — a tag split mid-way renders its hex as visible text.
+                // Prefix strips tags from Text BEFORE wrapping; our colorization runs later on
+                // WrappedText and is unaffected. Bind explicitly to the (Single) overload — there
+                // is also a parameterless forwarding overload we don't need (AmbiguousMatch guard).
+                Type speechBubbleType = AccessTools.TypeByName("RimTalk.UI.SpeechBubble");
+                if (speechBubbleType != null)
+                {
+                    MethodInfo computeDims = AccessTools.Method(speechBubbleType, "ComputeDimensions", new Type[] { typeof(float) });
+                    if (computeDims == null)
+                        computeDims = AccessTools.Method(speechBubbleType, "ComputeDimensions"); // fallback: sole overload
+                    if (computeDims != null)
+                    {
+                        harmony.Patch(computeDims,
+                            prefix: new HarmonyMethod(typeof(Patch_SpeechBubble_ComputeDimensions), nameof(Patch_SpeechBubble_ComputeDimensions.Prefix)));
                     }
                 }
             }
@@ -1514,102 +1663,127 @@ string displayNameStr = (settings.showDirectionalArrowInHistory && !string.IsNul
             if (Widgets.ButtonText(new Rect(copyBtnRect2.x + (quarterWidth + 5f) * 3, copyBtnRect2.y, quarterWidth, 30f), "RTDC_ExportHtml".Translate())) ExportChatLog(true);
         }
 
+        // ===== Settings page tab state (v1.2.04 redesign) =====
+        // Four tabs group related toggles so players find any option in one screen
+        // instead of scrolling a ~1600f single-column wall of checkboxes.
+        private static string _settingsTab = "Overview";
+        private static readonly string[] _settingsTabIds = { "Overview", "Display", "Colors", "Data" };
+
+        private void DrawSettingsTabButton(Listing_Standard listing, string tabId)
+        {
+            bool selected = _settingsTab == tabId;
+            string label = ("RTDC_Tab_" + tabId).Translate();
+            Color prev = GUI.color;
+            if (selected) GUI.color = new Color(0.75f, 0.85f, 1f);
+            if (listing.ButtonText((selected ? "▶ " : "  ") + label))
+                _settingsTab = tabId;
+            GUI.color = prev;
+        }
+
+        private void DrawSettingsHeader(Listing_Standard listing, string subtitleKey)
+        {
+            Text.Font = GameFont.Medium;
+            listing.Label("RTDC_SettingsTitle".Translate() + " v" + VersionString);
+            Text.Font = GameFont.Small;
+            GUI.color = new Color(0.6f, 0.7f, 0.85f, 0.9f);
+            listing.Label(subtitleKey.Translate());
+            GUI.color = Color.white;
+            listing.GapLine(6f);
+        }
+
         public override void DoSettingsWindowContents(Rect inRect)
         {
             if (settings == null) settings = GetSettings<DynamicColorSettings>();
 
-            Rect viewRect = new Rect(0, 0, inRect.width - 16f, 1350f);
-            Widgets.BeginScrollView(inRect, ref mainScrollPosition, viewRect);
+            // Tab bar: 4 equal buttons across the top.
+            float tabH = 32f;
+            Rect tabBar = new Rect(inRect.x, inRect.y, inRect.width, tabH);
+            float tabW = tabBar.width / _settingsTabIds.Length;
+            for (int i = 0; i < _settingsTabIds.Length; i++)
+            {
+                string id = _settingsTabIds[i];
+                bool sel = _settingsTab == id;
+                Rect btn = new Rect(tabBar.x + tabW * i, tabBar.y, tabW - 2f, tabH);
+                Color pc = GUI.color;
+                if (sel) GUI.color = new Color(0.55f, 0.65f, 0.85f, 0.35f);
+                Widgets.DrawBoxSolid(btn, sel ? new Color(0.45f, 0.55f, 0.75f, 0.35f) : new Color(0.2f, 0.2f, 0.2f, 0.35f));
+                if (Widgets.ButtonInvisible(btn))
+                {
+                    _settingsTab = id;
+                    _settingsContentHeight = 1350f; // re-measure on tab switch
+                }
+                if (sel) GUI.color = new Color(0.85f, 0.92f, 1f);
+                Widgets.Label(new Rect(btn.x + 6f, btn.y, btn.width - 12f, btn.height), ("RTDC_Tab_" + id).Translate());
+                GUI.color = pc;
+            }
+
+            // Content area below the tab bar.
+            Rect content = new Rect(inRect.x, inRect.y + tabH + 6f, inRect.width, inRect.height - tabH - 6f);
+
+            // Dynamic content height per tab (floor re-measured on switch).
+            if (_settingsContentHeight < 200f) _settingsContentHeight = 800f;
+            Rect viewRect = new Rect(0, 0, content.width - 16f, _settingsContentHeight);
+            Widgets.BeginScrollView(content, ref mainScrollPosition, viewRect);
 
             Listing_Standard listing = new Listing_Standard();
+            // CRITICAL: forbid the automatic column wrap (see v1.2.04 notes) — content must stay
+            // in one vertical column inside the scroll view.
+            listing.maxOneColumn = true;
             listing.Begin(viewRect);
 
-            Text.Font = GameFont.Medium;
-            listing.Label("RTDC_SettingsTitle".Translate() + " v" + VersionString);
-            Text.Font = GameFont.Small;
-            listing.GapLine(6f);
+            switch (_settingsTab)
+            {
+                case "Display": DrawSettingsTab_Display(listing); break;
+                case "Colors": DrawSettingsTab_Colors(listing); break;
+                case "Data": DrawSettingsTab_Data(listing); break;
+                default: DrawSettingsTab_Overview(listing); break;
+            }
 
-            // ===== [原生气泡支持] =====
-            // 默认开启：自动为 RimTalk 原生对话气泡（v1.2.6+ 自带）应用染色，玩家无需关心
-            // 使用的是旧版 Interaction Bubbles 还是 RimTalk 原生气泡。
-            Rect nativeBubbleRow = listing.GetRect(28f);
-            Widgets.CheckboxLabeled(new Rect(nativeBubbleRow.x, nativeBubbleRow.y, nativeBubbleRow.width - 40f, 28f),
-                "RTDC_EnableNativeBubbleSupport".Translate(), ref settings.enableNativeBubbleSupport);
-            TooltipHandler.TipRegion(new Rect(nativeBubbleRow.x, nativeBubbleRow.y, nativeBubbleRow.width - 40f, 28f),
-                "RTDC_EnableNativeBubbleSupportDesc".Translate());
-            if (Widgets.ButtonText(new Rect(nativeBubbleRow.xMax - 30f, nativeBubbleRow.y, 30f, 24f), "?"))
-                Find.WindowStack.Add(new Dialog_MessageBox("RTDC_EnableNativeBubbleSupportDesc".Translate(), "OK".Translate()));
-            listing.Gap(4f);
-            listing.GapLine(6f);
+            listing.End();
 
-            listing.Label("<b>" + "RTDC_BasicSettings".Translate() + " / " + "RTDC_HistorySettings".Translate() + "</b>");
+            // Record the real consumed height so the scroll range matches exactly.
+            float consumed = listing.CurHeight;
+            if (consumed > _settingsContentHeight + 0.5f || _settingsContentHeight - consumed > 50f)
+                _settingsContentHeight = Mathf.Max(200f, consumed);
 
-            // 行1
+            Widgets.EndScrollView();
+        }
+
+        // ===== [TAB: Overview] =====
+        // Master switches + the most frequently used toggles, one screen, no scroll needed.
+        private void DrawSettingsTab_Overview(Listing_Standard listing)
+        {
+            DrawSettingsHeader(listing, "RTDC_Tab_OverviewDesc");
+
+            // Master switches block (big impact, listed first)
+            listing.Label("<b>" + "RTDC_Tab_OverviewCore".Translate() + "</b>");
             DrawTwoColumnCheckbox(listing,
                 "RTDC_EnableMod".Translate(), ref settings.isGlobalEnabled, "RTDC_EnableModDesc".Translate(),
-                "RTDC_ShowHistoryTab".Translate(), ref settings.showHistoryTab, "RTDC_ShowHistoryTabDesc".Translate());
-            if (settings.showHistoryTab != DefDatabase<MainButtonDef>.GetNamed("RTDC_HistoryTab").buttonVisible) ApplyTabVisibility();
+                "RTDC_EnableRimTalkNameColoring".Translate(), ref settings.enableRimTalkNameColoring, "RTDC_EnableRimTalkNameColoringDesc".Translate());
+            DrawTwoColumnCheckbox(listing,
+                "RTDC_EnableChatColoring".Translate(), ref settings.enableChatColoring, "RTDC_EnableChatColoringDesc".Translate(),
+                "RTDC_EnableNativeBubbleSupport".Translate(), ref settings.enableNativeBubbleSupport, "RTDC_EnableNativeBubbleSupportDesc".Translate());
 
-            // 行2：加入显示头像开关
-            Rect row2 = listing.GetRect(24f);
-            float halfW = row2.width / 2f;
-            Widgets.CheckboxLabeled(new Rect(row2.x, row2.y, halfW - 5f, 24f), "RTDC_AutoExportHistory".Translate(), ref settings.autoExportHistory);
-            TooltipHandler.TipRegion(new Rect(row2.x, row2.y, halfW - 5f, 24f), "RTDC_AutoExportHistoryDesc".Translate());
-
-            Widgets.CheckboxLabeled(new Rect(row2.x + halfW, row2.y, halfW - 5f, 24f), "RTDC_ShowAvatarInHistory".Translate(), ref settings.showAvatarInHistory);
-
-            // 行2.5：悬挂缩进开关（参考 RimTuber 弹幕窗的悬挂缩进）
-            Rect rowHang = listing.GetRect(24f);
-            Widgets.CheckboxLabeled(new Rect(rowHang.x, rowHang.y, rowHang.width - 5f, 24f), "RTDC_HangIndentHistory".Translate(), ref settings.hangIndentHistory);
-            TooltipHandler.TipRegion(new Rect(rowHang.x, rowHang.y, rowHang.width - 5f, 24f), "RTDC_HangIndentHistoryDesc".Translate());
-
-            // 行3：Bubbles 检测
+            // Bubbles detection row (retry button when the mod is absent)
             bool hasBubbles = hasBubblesMod;
             string bubbleLabel = hasBubbles ? "RTDC_EnableBubblesSync".Translate() : ("RTDC_BubblesNotDetected".Translate() + " (Click Retry)");
             Rect row3 = listing.GetRect(24f);
-
             if (hasBubbles)
             {
-                Widgets.CheckboxLabeled(new Rect(row3.x, row3.y, halfW - 5f, 24f), bubbleLabel, ref settings.enableBubblesSync);
-                TooltipHandler.TipRegion(new Rect(row3.x, row3.y, halfW - 5f, 24f), "RTDC_EnableBubblesSyncDesc".Translate());
+                Widgets.CheckboxLabeled(new Rect(row3.x, row3.y, row3.width / 2f - 5f, 24f), bubbleLabel, ref settings.enableBubblesSync);
+                TooltipHandler.TipRegion(new Rect(row3.x, row3.y, row3.width / 2f - 5f, 24f), "RTDC_EnableBubblesSyncDesc".Translate());
             }
             else
             {
-                if (Widgets.ButtonText(new Rect(row3.x, row3.y, halfW - 5f, 24f), bubbleLabel)) TryPatchInteractionBubbles();
+                if (Widgets.ButtonText(new Rect(row3.x, row3.y, row3.width / 2f - 5f, 24f), bubbleLabel)) TryPatchInteractionBubbles();
             }
 
-            DrawTwoColumnCheckbox(listing,
-                "RTDC_EnableRimTalkNameColoring".Translate(), ref settings.enableRimTalkNameColoring, "RTDC_EnableRimTalkNameColoringDesc".Translate(),
-                "RTDC_EnableChatColoring".Translate(), ref settings.enableChatColoring, "RTDC_EnableChatColoringDesc".Translate());
+            listing.GapLine(6f);
 
-            DrawTwoColumnCheckbox(listing,
-                "RTDC_ShowDirectionalArrow".Translate(), ref settings.showDirectionalArrow, "RTDC_ShowDirectionalArrowDesc".Translate(),
-                "RTDC_EnableRelationEffects".Translate(), ref settings.enableRelationEffects, "RTDC_EnableRelationEffectsDesc".Translate());
-
-            // 悬浮窗悬挂缩进开关（首行在名字后，换行回卷到最左端全宽）
-            listing.CheckboxLabeled("RTDC_HangIndentOverlay".Translate(), ref settings.hangIndentOverlay,
-                "RTDC_HangIndentOverlayDesc".Translate());
-
-            // 历史记录窗 / 导出 的指向箭头独立开关（默认开，独立于主箭头开关）
-            listing.CheckboxLabeled("RTDC_ShowDirectionalArrowHistory".Translate(), ref settings.showDirectionalArrowInHistory,
-                "RTDC_ShowDirectionalArrowHistoryDesc".Translate());
-
-            // 纵向指向布局开关：仅在主指向箭头开启时才显示（避免横/纵冲突）
-            if (settings.showDirectionalArrow)
-            {
-                listing.CheckboxLabeled("RTDC_ShowDirectionalArrowVertical".Translate(), ref settings.showDirectionalArrowVertical,
-                    "RTDC_ShowDirectionalArrowVerticalDesc".Translate());
-            }
-
-            listing.Gap(0f);
-
-            listing.Gap(2f);
-            // 模组版本号（灰色小字，不显眼）
-            Text.Font = GameFont.Tiny;
-            GUI.color = new Color(0.5f, 0.5f, 0.5f, 0.8f);
-            Widgets.Label(listing.GetRect(18f), "RTDC_ModVersionLabel".Translate(DynamicColorMod.VersionString));
-            GUI.color = Color.white;
-            Text.Font = GameFont.Small;
+            // Quick links: history window + tab visibility
+            listing.Label("<b>" + "RTDC_HistorySettings".Translate() + "</b>");
+            listing.CheckboxLabeled("RTDC_ShowHistoryTab".Translate(), ref settings.showHistoryTab, "RTDC_ShowHistoryTabDesc".Translate());
+            if (settings.showHistoryTab != DefDatabase<MainButtonDef>.GetNamed("RTDC_HistoryTab").buttonVisible) ApplyTabVisibility();
 
             listing.Gap(4f);
             if (listing.ButtonText("RTDC_OpenHistoryWindow".Translate(), "RTDC_OpenHistoryWindowDesc".Translate()))
@@ -1617,7 +1791,52 @@ string displayNameStr = (settings.showDirectionalArrowInHistory && !string.IsNul
                 Window existing = Find.WindowStack.WindowOfType<RimTalkHistoryWindow>();
                 if (existing != null) existing.Close(); else Find.WindowStack.Add(new RimTalkHistoryWindow());
             }
+
             listing.GapLine(6f);
+            Text.Font = GameFont.Tiny;
+            GUI.color = new Color(0.5f, 0.5f, 0.5f, 0.8f);
+            listing.Label("RTDC_ModVersionLabel".Translate(DynamicColorMod.VersionString));
+            GUI.color = Color.white;
+            Text.Font = GameFont.Small;
+        }
+
+        // ===== [TAB: Display] =====
+        // Everything that changes WHERE/HOW text is laid out: arrows, badges, hanging indents.
+        private void DrawSettingsTab_Display(Listing_Standard listing)
+        {
+            DrawSettingsHeader(listing, "RTDC_Tab_DisplayDesc");
+
+            listing.Label("<b>" + "RTDC_Display_ArrowSection".Translate() + "</b>");
+            listing.CheckboxLabeled("RTDC_ShowDirectionalArrow".Translate(), ref settings.showDirectionalArrow, "RTDC_ShowDirectionalArrowDesc".Translate());
+            if (settings.showDirectionalArrow)
+            {
+                listing.CheckboxLabeled("    " + "RTDC_ShowDirectionalArrowVertical".Translate(), ref settings.showDirectionalArrowVertical,
+                    "RTDC_ShowDirectionalArrowVerticalDesc".Translate());
+            }
+            listing.CheckboxLabeled("RTDC_ShowDirectionalArrowHistory".Translate(), ref settings.showDirectionalArrowInHistory,
+                "RTDC_ShowDirectionalArrowHistoryDesc".Translate());
+            listing.CheckboxLabeled("RTDC_EnableRelationEffects".Translate(), ref settings.enableRelationEffects, "RTDC_EnableRelationEffectsDesc".Translate());
+
+            listing.GapLine(6f);
+            listing.Label("<b>" + "RTDC_Display_IndentSection".Translate() + "</b>");
+            listing.CheckboxLabeled("RTDC_HangIndentOverlay".Translate(), ref settings.hangIndentOverlay, "RTDC_HangIndentOverlayDesc".Translate());
+            listing.CheckboxLabeled("RTDC_HangIndentHistory".Translate(), ref settings.hangIndentHistory, "RTDC_HangIndentHistoryDesc".Translate());
+
+            listing.GapLine(6f);
+            listing.Label("<b>" + "RTDC_HistorySettings".Translate() + "</b>");
+            Rect rowH = listing.GetRect(24f);
+            float halfH = rowH.width / 2f;
+            Widgets.CheckboxLabeled(new Rect(rowH.x, rowH.y, halfH - 5f, 24f), "RTDC_AutoExportHistory".Translate(), ref settings.autoExportHistory);
+            TooltipHandler.TipRegion(new Rect(rowH.x, rowH.y, halfH - 5f, 24f), "RTDC_AutoExportHistoryDesc".Translate());
+            Widgets.CheckboxLabeled(new Rect(rowH.x + halfH, rowH.y, halfH - 5f, 24f), "RTDC_ShowAvatarInHistory".Translate(), ref settings.showAvatarInHistory);
+        }
+
+        // ===== [TAB: Colors] =====
+        // Everything that changes WHICH color is applied: pawn rules, special text styles, brackets.
+        private void DrawSettingsTab_Colors(Listing_Standard listing)
+        {
+            DrawSettingsHeader(listing, "RTDC_Tab_ColorsDesc");
+            float halfW = listing.ColumnWidth / 2f;
 
             listing.Label("<b>" + "RTDC_ColorRules".Translate() + "</b>");
             DrawTwoColumnCheckbox(listing,
@@ -1633,10 +1852,8 @@ string displayNameStr = (settings.showDirectionalArrowInHistory && !string.IsNul
 
             if (settings.enableForNonHumans)
             {
-                listing.Gap(2f);
                 Rect nhRow = listing.GetRect(24f);
-                Rect colorBtnRect = new Rect(nhRow.x + halfW, nhRow.y, halfW - 35f, 24f);
-                if (Widgets.ButtonText(colorBtnRect, "RTDC_SelectNonHumanColor".Translate()))
+                if (Widgets.ButtonText(new Rect(nhRow.x + halfW, nhRow.y, halfW - 35f, 24f), "RTDC_SelectNonHumanColor".Translate()))
                     Find.WindowStack.Add(new ColorPickerWindow(settings.nonHumanDefaultColor, DynamicColorSettings.DefaultNonHumanColor, "Non-Human", (c) => settings.nonHumanDefaultColor = c));
                 Widgets.DrawBoxSolid(new Rect(nhRow.x + halfW + halfW - 30f, nhRow.y, 24f, 24f), settings.nonHumanDefaultColor);
             }
@@ -1645,24 +1862,22 @@ string displayNameStr = (settings.showDirectionalArrowInHistory && !string.IsNul
             DrawTwoColumnCheckbox(listing,
                 "RTDC_UseFactionColor".Translate(), ref settings.useFactionColor, "RTDC_UseFactionColorDesc".Translate(),
                 "RTDC_AutoFavColor".Translate(), ref settings.autoApplyFavColor, "RTDC_AutoFavColorDesc".Translate());
-
             if (settings.autoApplyFavColor)
                 listing.CheckboxLabeled("  ↳ " + "RTDC_AutoApplyBold".Translate(), ref settings.autoApplyBold);
 
             settings.RebuildCache();
 
             listing.GapLine(6f);
-
             listing.Label("<b>" + "RTDC_StyleSettings".Translate() + "</b>");
 
             Rect stRow = listing.GetRect(24f);
             Widgets.CheckboxLabeled(new Rect(stRow.x, stRow.y, halfW - 5f, 24f), "RTDC_EnableSelfTalkColor".Translate(), ref settings.enableSelfTalkColor);
-
             if (settings.enableSelfTalkColor)
             {
                 if (Widgets.ButtonText(new Rect(stRow.x + halfW, stRow.y, halfW - 35f, 24f), "RTDC_SelectSelfTalkColor".Translate()))
                     Find.WindowStack.Add(new ColorPickerWindow(settings.selfTalkColor, DynamicColorSettings.DefaultSelfTalkColor, "(* Action *)", (c) => settings.selfTalkColor = c));
                 Widgets.DrawBoxSolid(new Rect(stRow.x + halfW + halfW - 30f, stRow.y, 24f, 24f), settings.selfTalkColor);
+
                 listing.Gap(2f);
                 DrawTwoColumnCheckbox(listing,
                     "RTDC_Bold".Translate(), ref settings.selfTalkBold, null,
@@ -1670,10 +1885,8 @@ string displayNameStr = (settings.showDirectionalArrowInHistory && !string.IsNul
             }
 
             listing.Gap(6f);
-
             Rect kmRow = listing.GetRect(24f);
             Widgets.CheckboxLabeled(new Rect(kmRow.x, kmRow.y, halfW - 5f, 24f), "RTDC_EnableKaomojiColoring".Translate(), ref settings.enableKaomojiColoring);
-
             if (settings.enableKaomojiColoring)
             {
                 if (Widgets.ButtonText(new Rect(kmRow.x + halfW, kmRow.y, halfW - 35f, 24f), "RTDC_SelectKaomojiColor".Translate()))
@@ -1693,7 +1906,6 @@ string displayNameStr = (settings.showDirectionalArrowInHistory && !string.IsNul
                 "RTDC_EnableBW".Translate(), ref settings.enableBlackWhiteEffect, "RTDC_EnableBWDesc".Translate());
 
             listing.GapLine(6f);
-
             listing.Label("<b>" + "RTDC_BracketStyleSettings".Translate() + "</b>");
             listing.Label("RTDC_BracketStyleDesc".Translate());
             listing.Gap(4f);
@@ -1730,20 +1942,20 @@ string displayNameStr = (settings.showDirectionalArrowInHistory && !string.IsNul
             {
                 settings.bracketStyleEntries.Clear();
             }
+        }
 
-            listing.GapLine(6f);
+        // ===== [TAB: Data] =====
+        // Name/keyword lists + danger-zone buttons, full width for comfortable editing.
+        private void DrawSettingsTab_Data(Listing_Standard listing)
+        {
+            DrawSettingsHeader(listing, "RTDC_Tab_DataDesc");
 
-            listing.Label("<b>" + "RTDC_DataManage".Translate() + "</b>");
-            listing.Gap(4f);
-
-            Rect dataSectionRect = listing.GetRect(420f);
-
+            float dataHeight = 460f;
+            Rect dataSectionRect = listing.GetRect(dataHeight);
             float gap = 10f;
             float colWidth = (dataSectionRect.width - gap) / 2f;
-
             Rect leftCol = new Rect(dataSectionRect.x, dataSectionRect.y, colWidth, dataSectionRect.height);
             Rect rightCol = new Rect(dataSectionRect.x + colWidth + gap, dataSectionRect.y, colWidth, dataSectionRect.height);
-
             DoNameManagementColumn(leftCol);
             DoKeywordManagementColumn(rightCol);
 
@@ -1765,9 +1977,6 @@ string displayNameStr = (settings.showDirectionalArrowInHistory && !string.IsNul
             {
                 Application.OpenURL("https://steamcommunity.com/sharedfiles/filedetails/?id=3723552881");
             }
-
-            listing.End();
-            Widgets.EndScrollView();
         }
 
         private void DoNameManagementColumn(Rect rect)
@@ -2370,7 +2579,6 @@ string displayNameStr = (settings.showDirectionalArrowInHistory && !string.IsNul
         private static FieldInfo _isCacheDirtyField;
         private static MethodInfo _recalcMethod;
         private static FieldInfo _rawDialogueField;
-        private static bool _diagMatchLogged;
         private static Type _rimTalkSettingsType;
         private static Type _settingsModType;
         private static MethodInfo _getModMethod;
@@ -2398,6 +2606,25 @@ string displayNameStr = (settings.showDirectionalArrowInHistory && !string.IsNul
 
         private static MethodInfo _drawParticipantsMethod;
         private static FieldInfo _conversationIdField;
+
+        // ===== [OVERLAY DIRECTION MAP — RimTalk v1.4.4+ adaptation] =====
+        // RimTalk v1.4.4 stopped populating TargetName/TargetLabel/DirectionWidth/TargetWidth in its
+        // overlay cache (UpdateAndRecalculateCache sets them null/0 unconditionally, DrawParticipants
+        // only draws "[A]"). Writing those fields back is dead code now — nobody consumes them.
+        // Instead, Patch_DrawMessageLog_Manual resolves each cached message's true recipient from our
+        // SessionHistory (first-hand data recorded at CreateInteraction time) and publishes it here,
+        // per frame; Patch_RimTalkDrawParticipants reads this map and draws "[A -> B]" itself.
+        public class OverlayDirectionInfo
+        {
+            public Pawn TargetPawn;
+            public string TargetName;
+            public string Badge;       // relationship prefix (♥ etc.), already colored-plain
+            public string SpeakerHex;  // speaker custom color hex (from GetPawnCustomColor)
+        }
+        public static readonly System.Collections.Generic.Dictionary<object, OverlayDirectionInfo> FrameDirections =
+            new System.Collections.Generic.Dictionary<object, OverlayDirectionInfo>();
+        public static int FrameDirectionsFrame = -1;
+
         private static FieldInfo _showGroupColorsField;
         private static FieldInfo _isUserEnteredField;
         private static FieldInfo _talkTypeField;
@@ -2610,10 +2837,16 @@ string displayNameStr = (settings.showDirectionalArrowInHistory && !string.IsNul
                             string rawName = _pawnNameField.GetValue(msg) as string;
                             if (string.IsNullOrEmpty(rawName)) continue;
 
-                            // ===== CRITICAL GUARD: skip rows that we already processed (prevents infinite stacking!) =====
-                            // After our patch writes the colored name (which contains rich tags and "->"), reading the
-                            // cache again on later OnGUI frames MUST NOT re-process it into an ever-growing chain.
-                            if (rawName.Contains("<color=") || rawName.Contains("->"))
+                            // ===== CRITICAL GUARD: skip rows we already processed (prevents infinite stacking!) =====
+                            // v1.2.07 FIX (defect D): this string-sniffing guard used to run for NEW-STYLE
+                            // rows too. PawnName is only written by the LEGACY path (we never touch it when
+                            // SpeakerLabel exists), so a PawnName colored by ANY external source (another
+                            // RimTalk addon, a translated overlay, a stale legacy write) made this row skip
+                            // the width sync/publish FOREVER — the overlay then drew a full name against a
+                            // too-small NameWidth (arrow/text overlap) until RimTalk happened to rebuild its
+                            // cache (e.g. after toggling a setting), which is exactly the "toggle fixed it"
+                            // behaviour players reported. Only LEGACY rows need the sniff.
+                            if (_speakerLabelField == null && (rawName.Contains("<color=") || rawName.Contains("->")))
                             {
                                 continue;
                             }
@@ -2722,20 +2955,9 @@ string displayNameStr = (settings.showDirectionalArrowInHistory && !string.IsNul
                                 recipientName = matchedItem.RecipientName;
                             }
 
-                            // TEMP DIAG (one-shot): dump match inputs for the newest row to diagnose
-                            // missing arrows. Remove once resolved.
-                            if (i == 0 && !_diagMatchLogged && !string.IsNullOrEmpty(rawDialogueForMatch))
-                            {
-                                _diagMatchLogged = true;
-                                var lastHist = DynamicColorMod.SessionHistory.Count > 0
-                                    ? DynamicColorMod.SessionHistory[DynamicColorMod.SessionHistory.Count - 1]
-                                    : null;
-                                Log.Warning($"[RTDC DIAG] noMatch={matchedItem == null} histCount={DynamicColorMod.SessionHistory.Count} " +
-                                    $"speaker={(speaker == null ? "NULL" : speaker.LabelShort)} " +
-                                    $"rawDia='{(rawDialogueForMatch ?? "").Substring(0, Math.Min(120, rawDialogueForMatch.Length))}' " +
-                                    $"lastOrig='{(lastHist != null ? lastHist.OriginalContent.Substring(0, Math.Min(120, lastHist.OriginalContent.Length)) : "(empty)")}' " +
-                                    $"lastRecip='{(lastHist != null ? (lastHist.RecipientName ?? "(null)") : "-")}'");
-                            }
+                            // TEMP DIAG removed (v1.2.04): the SessionHistory match pipeline is now proven
+                            // working (log evidence: noMatch=False with correct recipient); the missing arrows
+                            // were caused by RimTalk v1.4.4 dropping TargetLabel/DirectionWidth from its cache.
 
                             // Clean recipient name as well
                             string cleanRecipientName = string.IsNullOrEmpty(recipientName) ? "" : RichTagRegex.Replace(recipientName, "").Trim();
@@ -2750,6 +2972,33 @@ string displayNameStr = (settings.showDirectionalArrowInHistory && !string.IsNul
                             {
                                 recipientPawn = null;
                                 cleanRecipientName = "";
+                            }
+
+                            // ===== [PUBLISH DIRECTION MAP for Patch_RimTalkDrawParticipants] =====
+                            // v1.4.4+: RimTalk's cache no longer carries target info, so we hand it over
+                            // ourselves. Published every frame before DrawMessageLog's body draws rows.
+                            if (FrameDirectionsFrame != Time.frameCount)
+                            {
+                                FrameDirections.Clear();
+                                FrameDirectionsFrame = Time.frameCount;
+                            }
+                            // v1.2.05: only publish when the overlay arrow toggle is ON (the consumer
+                            // re-checks too, but skipping here saves per-row color lookups every frame
+                            // and keeps the map semantics = "directional rows exist").
+                            if (DynamicColorMod.settings.showDirectionalArrow &&
+                                (recipientPawn != null || !string.IsNullOrEmpty(cleanRecipientName)))
+                            {
+                                bool badgeOut;
+                                Color speakCol = DynamicColorMod.GetPawnCustomColor(speaker, cleanRawName, out badgeOut);
+                                FrameDirections[msg] = new OverlayDirectionInfo
+                                {
+                                    TargetPawn = recipientPawn,
+                                    TargetName = cleanRecipientName,
+                                    Badge = (DynamicColorMod.settings.enableRelationEffects && speaker != null && recipientPawn != null)
+                                        ? DynamicColorMod.GetRelationshipPrefix(speaker, recipientPawn)
+                                        : "",
+                                    SpeakerHex = ColorUtility.ToHtmlStringRGB(speakCol)
+                                };
                             }
 
                             if (!DynamicColorMod.settings.isGlobalEnabled)
@@ -2767,7 +3016,12 @@ string displayNameStr = (settings.showDirectionalArrowInHistory && !string.IsNul
                             string colorizedDialogue = dialogue;
                             if (DynamicColorMod.settings.enableChatColoring && !string.IsNullOrEmpty(dialogue))
                             {
-                                string plainDialogue = dialogue.IndexOf('<') >= 0 ? RichTagRegex.Replace(dialogue, "") : dialogue;
+                                // v1.2.06: after stripping whole tags, ALSO remove broken remnants
+                                // (dangling "<color=#0555FF", orphan "0555FFF>") so half-tags can't
+                                // leak as visible hex text through any downstream path.
+                                string plainDialogue = dialogue.IndexOf('<') >= 0
+                                    ? DynamicColorMod.SanitizeBrokenTags(RichTagRegex.Replace(dialogue, ""))
+                                    : DynamicColorMod.SanitizeBrokenTags(dialogue);
                                 colorizedDialogue = DynamicColorMod.ColorizeStringCached(plainDialogue);
                             }
                             if (colorizedDialogue != dialogue)
@@ -2782,7 +3036,7 @@ string displayNameStr = (settings.showDirectionalArrowInHistory && !string.IsNul
                                 Color nameColor = DynamicColorMod.GetPawnCustomColor(speaker, cleanRawName, out isSpeakerBold);
                                 string nameHex = ColorUtility.ToHtmlStringRGB(nameColor);
 
-                                if (DynamicColorMod.settings.showDirectionalArrow && recipientPawn != null)
+                                if (DynamicColorMod.settings.showDirectionalArrow && !string.IsNullOrEmpty(cleanRecipientName))
                                 {
                                     string badge = "";
                                     if (DynamicColorMod.settings.enableRelationEffects && speaker != null)
@@ -2798,105 +3052,85 @@ string displayNameStr = (settings.showDirectionalArrowInHistory && !string.IsNul
                                     Color recipientColor = DynamicColorMod.GetPawnCustomColor(recipientPawn, cleanRecipientName, out isRecipientBold);
                                     string recipientHex = ColorUtility.ToHtmlStringRGB(recipientColor);
 
-// NEW-STYLE (RimTalk with SpeakerLabel/TargetLabel): RimTalk's DrawParticipants
-                                    // draws [A -> B] itself using per-segment widths. We must NOT touch PawnName/
-                                    // NameWidth/LineHeight (that's what caused the overlap + lost coloring). Only
-                                    // colorize the two labels and keep the segment widths aligned.
-                                    if (_speakerLabelField != null && _targetLabelField != null)
+// NEW-STYLE (RimTalk with SpeakerLabel/TargetLabel): since v1.4.4 RimTalk's DrawParticipants
+                                    // only draws "[A]" — the arrow/target rendering is entirely OURS (via the
+                                    // FrameDirections map published above + Patch_RimTalkDrawParticipants).
+                                    // Here we only colorize the SpeakerLabel (DrawParticipants draws it through
+                                    // UIUtil.DrawClickablePawnName) and keep NameWidth/LineHeight consistent
+                                    // with what our renderer will actually draw, so the dialogue column starts
+                                    // at the right x and never overlaps.
+                                    if (_speakerLabelField != null)
                                     {
+                                        // v1.2.06: honor the speaker's own bold flag (was fetched but never
+                                        // applied — target B got <b> while speaker A stayed regular).
                                         string coloredSpeaker = $"<color=#{nameHex}>{badge}{cleanRawName}</color>";
-                                        string coloredTarget = $"<color=#{recipientHex}>{cleanRecipientName}</color>";
+                                        if (isSpeakerBold) coloredSpeaker = $"<b>{coloredSpeaker}</b>";
+                                        SetStringFieldIfChanged(_speakerLabelField, msg, coloredSpeaker);
+
+                                        // --- Keep the width fields in sync with OUR [A -> B] renderer ---
+                                        // v1.2.07: BOLD-AWARE measurement. The names render with <b> tags when
+                                        // their entries are bold (manual entry bold / favorite-color auto bold),
+                                        // and bold glyphs are wider than the regular ones CalcSize reports.
+                                        // Measuring plain text under-measured bold names -> dialogue overlapped
+                                        // the bold target name. Measure with the real weight + a 2px pad.
+                                        float badgeW = string.IsNullOrEmpty(badge) ? 0f : DynamicColorMod.MeasureTextWidth(badge, false);
+                                        float speakerW = DynamicColorMod.MeasureTextWidth(cleanRawName, isSpeakerBold) + DynamicColorMod.SegmentSafetyPad;
+                                        float targetW = DynamicColorMod.MeasureTextWidth(cleanRecipientName, isRecipientBold) + DynamicColorMod.SegmentSafetyPad;
+                                        float arrowW = Text.CalcSize(" -> ").x + DynamicColorMod.SegmentSafetyPad;
+                                        float leftBW = _leftBracketWidthField != null ? (float)_leftBracketWidthField.GetValue(msg) : 0f;
+                                        if (leftBW <= 0f) leftBW = Text.CalcSize("[").x;
+                                        leftBW += DynamicColorMod.SegmentSafetyPad;
+                                        float rightBW = _rightBracketWidthField != null ? (float)_rightBracketWidthField.GetValue(msg) : 0f;
+                                        if (rightBW <= 0f) rightBW = Text.CalcSize("]").x;
+                                        rightBW += DynamicColorMod.SegmentSafetyPad;
 
                                         if (DynamicColorMod.settings.showDirectionalArrowVertical)
                                         {
-                                            // VERTICAL layout: write plain colored single names (no \n, no arrow here);
-                                            // Patch_RimTalkDrawParticipants (registered in TryPatchRimTalkSafe)
-                                            // fully replaces RimTalk's DrawParticipants and draws:
-                                            //   line1: [A]          (speaker, identity-colored brackets)
-                                            //   line2: -> [B]       (white arrow; [B] brackets use recipient identity color)
-                                            // Dialogue rect is computed by RimTalk from NameWidth and stays top-aligned,
-                                            // i.e. on A's line — exactly the requested layout.
-                                            SetStringFieldIfChanged(_speakerLabelField, msg, coloredSpeaker);
-                                            SetStringFieldIfChanged(_targetLabelField, msg, coloredTarget);
-
-                                            float badgeWv = string.IsNullOrEmpty(badge) ? 0f : Text.CalcSize(badge).x;
-                                            float speakerWv = Text.CalcSize(cleanRawName).x + badgeWv;
-                                            float targetWv = Text.CalcSize(cleanRecipientName).x;
-                                            if (_speakerWidthField != null) SetFloatFieldIfChanged(_speakerWidthField, msg, speakerWv);
-                                            if (_targetWidthField != null) SetFloatFieldIfChanged(_targetWidthField, msg, targetWv);
-
-                                            float leftBW = _leftBracketWidthField != null ? (float)_leftBracketWidthField.GetValue(msg) : 0f;
-                                            float arrowWv = Text.CalcSize("->").x;
-                                            float rightBW = _rightBracketWidthField != null ? (float)_rightBracketWidthField.GetValue(msg) : 0f;
-                                            // line1 = "[A]" ;  line2 = "-> [B]"   (indent not needed with arrows at column start)
-                                            float line1W = leftBW + speakerWv + rightBW;
-                                            float line2W = arrowWv + leftBW + targetWv + rightBW;
-                                            float widestLine = Mathf.Max(line1W, line2W);
+                                            // line1 "[A]" / line2 "A -> [B]"; NameWidth = widest line.
+                                            float line1W = leftBW + speakerW + badgeW + rightBW;
+                                            float line2W = arrowW + leftBW + targetW + rightBW;
+                                            float widest = Mathf.Max(line1W, line2W);
+                                            if (_speakerWidthField != null) SetFloatFieldIfChanged(_speakerWidthField, msg, speakerW + badgeW);
+                                            if (_targetWidthField != null) SetFloatFieldIfChanged(_targetWidthField, msg, targetW);
                                             if (_nameWidthField != null)
-                                                SetFloatFieldIfChanged(_nameWidthField, msg, Mathf.Max((float)_nameWidthField.GetValue(msg), widestLine));
+                                                SetFloatFieldIfChanged(_nameWidthField, msg, Mathf.Max((float)_nameWidthField.GetValue(msg), widest));
                                             if (_lineHeightField != null)
                                                 SetFloatFieldIfChanged(_lineHeightField, msg, Mathf.Max((float)_lineHeightField.GetValue(msg), Text.LineHeightOf(GameFont.Small) * 2f + 2f));
                                         }
                                         else
                                         {
-                                            SetStringFieldIfChanged(_speakerLabelField, msg, coloredSpeaker);
-                                            SetStringFieldIfChanged(_targetLabelField, msg, coloredTarget);
-                                            // RimTalk 1.2.2+: unless OverlayShowTargetName is ON, its cache sets TargetName=null so
-                                            // DrawParticipants would SKIP the arrow/target. Force TargetName + DirectionWidth back so
-                                            // [A -> B] renders natively with our colored labels.
-                                            if (_targetNameField != null) SetStringFieldIfChanged(_targetNameField, msg, cleanRecipientName);
-                                            if (_directionWidthField != null) SetFloatFieldIfChanged(_directionWidthField, msg, Text.CalcSize(" -> ").x);
-                                            // RimTalk also leaves TargetPawnInstance=null when OverlayShowTargetName is OFF, which
-                                            // makes the target name non-clickable. Restore our resolved recipient Pawn so the
-                                            // target is clickable (jump to pawn) just like the speaker.
-                                            if (_targetPawnInstField != null && recipientPawn != null)
-                                            {
-                                                try
-                                                {
-                                                    if (_targetPawnInstField.GetValue(msg) as Pawn != recipientPawn)
-                                                        _targetPawnInstField.SetValue(msg, recipientPawn);
-                                                }
-                                                catch { }
-                                            }
+                                            // HORIZONTAL single line "[A -> B]": NameWidth must cover the whole
+                                            // segment chain so RimTalk's dialogue rect starts after it.
+                                            float segmentTotal = leftBW + speakerW + badgeW + arrowW + targetW + rightBW;
+                                            if (_speakerWidthField != null) SetFloatFieldIfChanged(_speakerWidthField, msg, speakerW + badgeW);
+                                            if (_targetWidthField != null) SetFloatFieldIfChanged(_targetWidthField, msg, targetW);
+                                            if (_directionWidthField != null) SetFloatFieldIfChanged(_directionWidthField, msg, arrowW);
+                                            if (_nameWidthField != null)
+                                                SetFloatFieldIfChanged(_nameWidthField, msg, Mathf.Max((float)_nameWidthField.GetValue(msg), segmentTotal));
                                         }
 
-                                        // Measure segment widths under the same font RimTalk will render with.
-                                        // Badge width must be included so [♥ A -> B] never overflows the name column.
-                                        float speakerWidthV = Text.CalcSize(cleanRawName).x;
-                                        float targetWidthV = _targetLabelField == null ? 0f : Text.CalcSize(cleanRecipientName).x;
-                                        float badgeWidthV = string.IsNullOrEmpty(badge) ? 0f : Text.CalcSize(badge).x;
-                                        if (_speakerWidthField != null)
-                                            SetFloatFieldIfChanged(_speakerWidthField, msg, speakerWidthV + badgeWidthV);
-                                        if (_targetWidthField != null)
-                                            SetFloatFieldIfChanged(_targetWidthField, msg, targetWidthV);
-
-                                        // VERTICAL layout note: the two-line name column is drawn by OUR
-                                        // DrawParticipants prefix and its NameWidth was already computed per-line
-                                        // (widest of "[A]" / "-> [B]") above. Applying the HORIZONTAL single-line
-                                        // total here would inflate NameWidth far beyond the actual need, shrinking
-                                        // the dialogue column until RimTalk's FitDialogueToHeight TRUNCATES the
-                                        // newest dialogue (player-visible symptom: "最后一行不显示").
-                                        if (!DynamicColorMod.settings.showDirectionalArrowVertical)
+                                        // TargetPawnInstance: keep for click-to-jump when our renderer reads the
+                                        // FrameDirections map (it carries its own copy, but restore the cache field
+                                        // too so legacy code paths / other addons stay consistent).
+                                        if (_targetPawnInstField != null && recipientPawn != null)
                                         {
-                                            // RimTalk's dialogue rect starts at rowRect.x + NameWidth + TextPadding, so
-                                            // NameWidth MUST be >= left bracket + speaker(+badge) + direction + target
-                                            // + right bracket. Take the max with RimTalk's cached value (respects aligned
-                                            // name-column mode and never shrinks the column).
-                                            float leftBracketW = _leftBracketWidthField != null ? (float)_leftBracketWidthField.GetValue(msg) : 0f;
-                                            float directionW = _directionWidthField != null ? (float)_directionWidthField.GetValue(msg) : 0f;
-                                            float rightBracketW = _rightBracketWidthField != null ? (float)_rightBracketWidthField.GetValue(msg) : 0f;
-                                            float segmentTotal = leftBracketW + speakerWidthV + badgeWidthV + directionW + targetWidthV + rightBracketW;
-                                            if (_nameWidthField != null)
+                                            try
                                             {
-                                                float cachedNameWidth = (float)_nameWidthField.GetValue(msg);
-                                                SetFloatFieldIfChanged(_nameWidthField, msg, Mathf.Max(cachedNameWidth, segmentTotal));
+                                                if (_targetPawnInstField.GetValue(msg) as Pawn != recipientPawn)
+                                                    _targetPawnInstField.SetValue(msg, recipientPawn);
                                             }
+                                            catch { }
                                         }
                                     }
                                     else
                                     {
                                         // LEGACY RimTalk: draws the whole PawnName in one rect.
-                                        string formattedDisplayName = $"<color=#{nameHex}>{badge}{cleanRawName}</color> <color=#{bracketHex}>-></color> <color=#{recipientHex}>{cleanRecipientName}</color>";
+                                        // v1.2.06: bold each name independently via its own flag.
+                                        string speakerPart = $"<color=#{nameHex}>{badge}{cleanRawName}</color>";
+                                        if (isSpeakerBold) speakerPart = $"<b>{speakerPart}</b>";
+                                        string targetPart = $"<color=#{recipientHex}>{cleanRecipientName}</color>";
+                                        if (isRecipientBold) targetPart = $"<b>{targetPart}</b>";
+                                        string formattedDisplayName = $"{speakerPart} <color=#{bracketHex}>-></color> {targetPart}";
                                         string plainDisplayName = $"[{badge}{cleanRawName} -> {cleanRecipientName}]";
 
                                         SetStringFieldIfChanged(_pawnNameField, msg, formattedDisplayName);
@@ -2918,13 +3152,33 @@ else
                                     {
                                         // NEW-STYLE: color the speaker label ONLY (no arrow, no target). RimTalk
                                         // draws its own native arrow + target using our tinted speaker name.
+                                        // v1.2.06: apply the speaker bold flag here too.
                                         string coloredSpeaker = $"<color=#{nameHex}>{cleanRawName}</color>";
+                                        if (isSpeakerBold) coloredSpeaker = $"<b>{coloredSpeaker}</b>";
                                         SetStringFieldIfChanged(_speakerLabelField, msg, coloredSpeaker);
+
+                                        // v1.2.07 FIX (defect B): monologue / unmatched rows render the FULL
+                                        // colored name ourselves, while RimTalk's cached NameWidth measured a
+                                        // CLAMPED label ("long name..."). With long names the cached value is
+                                        // narrower than the name we draw, so the dialogue text pressed onto it.
+                                        // Give NameWidth a floor of "[" + full name + "]".
+                                        if (_nameWidthField != null)
+                                        {
+                                            float mLB = _leftBracketWidthField != null ? (float)_leftBracketWidthField.GetValue(msg) : 0f;
+                                            if (mLB <= 0f) mLB = Text.CalcSize("[").x;
+                                            mLB += DynamicColorMod.SegmentSafetyPad;
+                                            float mRB = _rightBracketWidthField != null ? (float)_rightBracketWidthField.GetValue(msg) : 0f;
+                                            if (mRB <= 0f) mRB = Text.CalcSize("]").x;
+                                            mRB += DynamicColorMod.SegmentSafetyPad;
+                                            float mNameW = DynamicColorMod.MeasureTextWidth(cleanRawName, isSpeakerBold) + DynamicColorMod.SegmentSafetyPad;
+                                            SetFloatFieldIfChanged(_nameWidthField, msg, Mathf.Max((float)_nameWidthField.GetValue(msg), mLB + mNameW + mRB));
+                                        }
                                     }
                                     else
                                     {
                                         // LEGACY: write the whole PawnName + NameWidth.
                                         string formattedDisplayName = $"<color=#{nameHex}>{cleanRawName}</color>";
+                                        if (isSpeakerBold) formattedDisplayName = $"<b>{formattedDisplayName}</b>";
                                         string plainDisplayName = $"[{cleanRawName}]" ;
 
                                         SetStringFieldIfChanged(_pawnNameField, msg, formattedDisplayName);
@@ -2939,10 +3193,55 @@ else
                             }
                             else
                             {
-                                // If name coloring is disabled, still ensure widths are correct.
-                                // NEW-STYLE: leave NameWidth/LineHeight to RimTalk; LEGACY: set NameWidth for clean names.
-                                if (_speakerLabelField == null && _nameWidthField != null)
+                                // v1.2.07 FIX (defect A): width sync must NOT depend on name coloring.
+                                // Arrow data is published independently (showDirectionalArrow), so with
+                                // "RimTalk name coloring" OFF we still draw [A -> B] — and NameWidth must
+                                // cover it, otherwise RimTalk's dialogue text starts inside the arrow/target.
+                                // (Also covers monologue rows: floor = "[" + full name + "]".)
+                                if (_speakerLabelField != null && _nameWidthField != null)
                                 {
+                                    bool offSpeakerBold;
+                                    DynamicColorMod.GetPawnCustomColor(speaker, cleanRawName, out offSpeakerBold);
+                                    bool offTargetBold;
+                                    DynamicColorMod.GetPawnCustomColor(recipientPawn, cleanRecipientName, out offTargetBold);
+                                    string offBadge = (DynamicColorMod.settings.enableRelationEffects && speaker != null)
+                                        ? DynamicColorMod.GetRelationshipPrefix(speaker, recipientPawn) : "";
+                                    float offBadgeW = string.IsNullOrEmpty(offBadge) ? 0f : DynamicColorMod.MeasureTextWidth(offBadge, false);
+                                    float offSpeakerW = DynamicColorMod.MeasureTextWidth(cleanRawName, offSpeakerBold) + DynamicColorMod.SegmentSafetyPad;
+                                    float offTargetW = DynamicColorMod.MeasureTextWidth(cleanRecipientName, offTargetBold) + DynamicColorMod.SegmentSafetyPad;
+                                    float offArrowW = Text.CalcSize(" -> ").x + DynamicColorMod.SegmentSafetyPad;
+                                    float offLB = _leftBracketWidthField != null ? (float)_leftBracketWidthField.GetValue(msg) : 0f;
+                                    if (offLB <= 0f) offLB = Text.CalcSize("[").x;
+                                    offLB += DynamicColorMod.SegmentSafetyPad;
+                                    float offRB = _rightBracketWidthField != null ? (float)_rightBracketWidthField.GetValue(msg) : 0f;
+                                    if (offRB <= 0f) offRB = Text.CalcSize("]").x;
+                                    offRB += DynamicColorMod.SegmentSafetyPad;
+
+                                    bool dirRow = DynamicColorMod.settings.showDirectionalArrow && !string.IsNullOrEmpty(cleanRecipientName);
+                                    float floorW;
+                                    if (dirRow)
+                                    {
+                                        if (DynamicColorMod.settings.showDirectionalArrowVertical)
+                                        {
+                                            float l1 = offLB + offSpeakerW + offBadgeW + offRB;
+                                            float l2 = offArrowW + offLB + offTargetW + offRB;
+                                            floorW = Mathf.Max(l1, l2);
+                                        }
+                                        else
+                                        {
+                                            floorW = offLB + offSpeakerW + offBadgeW + offArrowW + offTargetW + offRB;
+                                        }
+                                    }
+                                    else
+                                    {
+                                        // Monologue row: only "[name]" is drawn.
+                                        floorW = offLB + offSpeakerW + offBadgeW + offRB;
+                                    }
+                                    SetFloatFieldIfChanged(_nameWidthField, msg, Mathf.Max((float)_nameWidthField.GetValue(msg), floorW));
+                                }
+                                else if (_speakerLabelField == null && _nameWidthField != null)
+                                {
+                                    // LEGACY: RimTalk draws the whole PawnName in one rect.
                                     string plainDisplayName = string.IsNullOrEmpty(cleanRecipientName) ? $"[{cleanRawName}]" : $"[{cleanRawName} -> {cleanRecipientName}]";
                                     nameWidth = Text.CalcSize(plainDisplayName).x + 2f;
                                     SetFloatFieldIfChanged(_nameWidthField, msg, nameWidth);
@@ -3002,7 +3301,7 @@ else
 
                                 bool twoLineName = DynamicColorMod.settings.showDirectionalArrow
                                                    && DynamicColorMod.settings.showDirectionalArrowVertical
-                                                   && recipientPawn != null;
+                                                   && (recipientPawn != null || !string.IsNullOrEmpty(cleanRecipientName));
                                 float singleNameH = Mathf.Max(Text.LineHeightOf(GameFont.Small), Text.CalcSize("[" + (cleanRawName ?? "") + "]").y);
                                 float nameColumnHeight = twoLineName
                                     ? Text.LineHeightOf(GameFont.Small) * 2f + 2f
@@ -3076,7 +3375,10 @@ else
                                     Rect rowRect = new Rect(contentRect.x, currentY, contentRect.width, rowHeight);
                                     float msgNameWidth = (float)_nameWidthField.GetValue(message);
                                     string msgDiag = _dialogueField != null ? (_dialogueField.GetValue(message) as string ?? "") : "";
-                                    string msgTargetLabel = _targetLabelField != null ? (_targetLabelField.GetValue(message) as string) : null;
+                                    // v1.4.4+: cache TargetLabel is always null — read the direction map instead.
+                                    Patch_DrawMessageLog_Manual.OverlayDirectionInfo msgDir =
+                                        FrameDirections.TryGetValue(message, out var md) ? md : null;
+                                    string msgTargetLabel = msgDir != null ? msgDir.TargetName : null;
 
                                     bool isUserEntered = false;
                                     if (_isUserEnteredField != null)
@@ -3112,7 +3414,19 @@ else
                                         GUI.color = UserNameColor;
                                     }
 
-                                    _drawParticipantsMethod?.Invoke(null, new object[] { participantRowRect, message });
+                                    // Route participant drawing through OUR Prefix when a direction exists
+                                    // (direct Invoke would bypass Harmony and lose the arrow on v1.4.4).
+                                    // Our Prefix returns false-y via exception-safe fallback; simplest correct
+                                    // approach: call our Prefix first — if it handled the row (returned false),
+                                    // skip the native invoke entirely.
+                                    bool handledByUs = false;
+                                    try
+                                    {
+                                        handledByUs = !Patch_RimTalkDrawParticipants.Prefix(participantRowRect, message);
+                                    }
+                                    catch { }
+                                    if (!handledByUs)
+                                        _drawParticipantsMethod?.Invoke(null, new object[] { participantRowRect, message });
 
                                     if (isAnnouncement) GUI.color = AnnounceTextColor;
                                     else if (isUser) GUI.color = UserTextColor;
@@ -3206,6 +3520,7 @@ else
         private static FieldInfo _rightBracketWidthField;
         private static FieldInfo _isUserEnteredField;
         private static MethodInfo _drawClickableNameMethod;
+        private static readonly Regex RichTagStripRegex = new Regex("<.*?>", RegexOptions.Compiled);
 
         private static void DrawName(Rect rect, string label, Pawn pawn)
         {
@@ -3257,12 +3572,69 @@ else
                             new Type[] { typeof(Rect), typeof(string), typeof(Pawn), typeof(bool) });
                 }
 
+                // ===== [RimTalk v1.4.4+] SOURCE OF TRUTH: the FrameDirections map =====
+                // RimTalk's cache no longer carries TargetLabel (null) / DirectionWidth (0), so the old
+                // "read TargetLabel from the cache" path is dead. Patch_DrawMessageLog_Manual publishes
+                // the true recipient (resolved from our first-hand SessionHistory) every frame BEFORE
+                // rows are drawn.
+                Patch_DrawMessageLog_Manual.OverlayDirectionInfo dir =
+                    Patch_DrawMessageLog_Manual.FrameDirections.TryGetValue(message, out var d) ? d : null;
+
+                // v1.2.05 REGRESSION FIX (player report): the arrow toggle must be honored HERE too.
+                // In v1.2.04 the publisher wrote FrameDirections unconditionally and this consumer drew
+                // "[A -> B]" even with the arrow OFF, while the name-coloring branch sized NameWidth for
+                // a bare "[A]" — dialogue text then overlapped the arrow/target. Forcing dir = null when
+                // the toggle is OFF routes to the monologue renderer (colored [A], wrap fix, no arrow),
+                // which matches the NameWidth the coloring branch reserved.
+                if (dir != null && !DynamicColorMod.settings.showDirectionalArrow)
+                    dir = null;
+
+                // ROOT CAUSE of "[慕尼" + wrapped "]": RimTalk (and our old code) measures each segment
+                // with CalcSize and draws into an EXACT-FIT rect while GUI.Label has word wrap ON — CJK
+                // chars may break between any two characters, and sub-pixel rounding makes the last char
+                // "not quite fit" and fold onto a hidden second line. Fix: draw everything with
+                // Text.WordWrap = false and add a small safety pad to each segment rect.
+                bool wrapPrev = Text.WordWrap;
+                Text.WordWrap = false;
+
+                if (dir == null || string.IsNullOrEmpty(dir.TargetName))
+                {
+                    // MONOLOGUE: take over from RimTalk's exact-fit renderer so "[A]" never wraps.
+                    string monoLabel = _speakerLabelField.GetValue(message) as string;
+                    if (string.IsNullOrEmpty(monoLabel)) { Text.WordWrap = wrapPrev; return true; }
+
+                    Pawn monoPawn = _pawnInstField?.GetValue(message) as Pawn;
+                    Color monoColor = monoPawn != null ? PawnNameColorUtility.PawnNameColorOf(monoPawn) : Color.white;
+
+                    string monoPlain = RichTagStripRegex.Replace(monoLabel, "").Trim();
+                    float mLB = Text.CalcSize("[").x;
+                    float mRB = Text.CalcSize("]").x;
+                    float mW = Text.CalcSize(monoPlain).x + 1f;
+
+                    GameFont mPrevFont = Text.Font;
+                    TextAnchor mPrevAnchor = Text.Anchor;
+                    Color mPrevGui = GUI.color;
+                    Text.Anchor = TextAnchor.UpperLeft;
+
+                    GUI.color = monoColor;
+                    Widgets.Label(new Rect(rowRect.x, rowRect.y, mLB + 2f, rowRect.height), "[");
+                    GUI.color = Color.white;
+                    DrawName(new Rect(rowRect.x + mLB + 1f, rowRect.y, mW, rowRect.height), monoLabel, monoPawn);
+                    GUI.color = monoColor;
+                    Widgets.Label(new Rect(rowRect.x + mLB + 1f + mW, rowRect.y, mRB + 2f, rowRect.height), "]");
+
+                    GUI.color = mPrevGui;
+                    Text.Anchor = mPrevAnchor;
+                    Text.Font = mPrevFont;
+                    Text.WordWrap = wrapPrev;
+                    return false;
+                }
+
                 string speakerLabel = _speakerLabelField.GetValue(message) as string;
-                string targetLabel = _targetLabelField.GetValue(message) as string;
-                if (string.IsNullOrEmpty(targetLabel)) return true; // monologue -> RimTalk draws [A] natively
+                string targetLabel = dir.TargetName;
 
                 Pawn speakerPawn = _pawnInstField?.GetValue(message) as Pawn;
-                Pawn targetPawn = _targetPawnInstField?.GetValue(message) as Pawn;
+                Pawn targetPawn = dir.TargetPawn;
 
                 Color speakerColor = Color.white;
                 if (speakerPawn != null) speakerColor = PawnNameColorUtility.PawnNameColorOf(speakerPawn);
@@ -3270,19 +3642,54 @@ else
 
                 bool vertical = DynamicColorMod.settings.showDirectionalArrow && DynamicColorMod.settings.showDirectionalArrowVertical;
 
+                // ===== UNCONDITIONAL plain-text re-measure (v1.2.04, bold-aware since v1.2.07) =====
+                // Widths in RimTalk's cache are stale/zero on v1.4.4 (target fields dropped) and were
+                // measured against a DIFFERENT font at cache-build time. Re-measure everything here,
+                // right before drawing, with tag-free text under the CURRENT font.
+                // v1.2.07: measure with the SAME WEIGHT the glyph is rendered with (<b> tags are
+                // stripped by Text.CalcSize, so bold names used to be under-measured by exactly the
+                // amount that let the dialogue text press onto the bold target name).
+                // NOTE: speakerLabel as written by the DrawMessageLog prefix is "{badge}{name}" wrapped
+                // in one <color> tag, so its stripped text ALREADY contains the badge characters — never
+                // add badgeW again on top (double-count inflated NameWidth and squeezed the dialogue).
+                string plainSpeakerFull = RichTagStripRegex.Replace(speakerLabel ?? "", "").Trim();
+                if (string.IsNullOrEmpty(plainSpeakerFull)) plainSpeakerFull = speakerPawn?.LabelShort ?? "";
+                bool speakerBoldRender = !string.IsNullOrEmpty(speakerLabel)
+                                         && speakerLabel.IndexOf("<b>", StringComparison.OrdinalIgnoreCase) >= 0;
+                string badgeText = dir.Badge ?? "";
+                float badgeW = string.IsNullOrEmpty(badgeText) ? 0f : DynamicColorMod.MeasureTextWidth(badgeText, false);
+                float speakerW;
+                if (!string.IsNullOrEmpty(badgeText) && plainSpeakerFull.EndsWith(badgeText.Trim()))
+                    speakerW = DynamicColorMod.MeasureTextWidth(plainSpeakerFull, speakerBoldRender);   // badge already inside
+                else
+                    speakerW = DynamicColorMod.MeasureTextWidth(plainSpeakerFull, speakerBoldRender) + badgeW; // defensive: badge separate
+                // Shared safety pad: CalcSize vs rendered glyphs can differ by sub-pixel rounding.
+                speakerW += DynamicColorMod.SegmentSafetyPad;
+                float leftBW = Text.CalcSize("[").x;
+                float rightBW = Text.CalcSize("]").x;
+                bool targetBoldMeasured;
+                DynamicColorMod.GetPawnCustomColor(targetPawn, targetLabel, out targetBoldMeasured);
+                float targetW = DynamicColorMod.MeasureTextWidth(targetLabel, targetBoldMeasured) + DynamicColorMod.SegmentSafetyPad;
+                float dirW = Text.CalcSize(" -> ").x + DynamicColorMod.SegmentSafetyPad;
+                float arrowW2 = Text.CalcSize("->").x;
                 if (vertical)
                 {
-                    // line1: [A] -> speaker identity brackets; line2: -> [B] -> arrow white,
+                    // line1: "[A]" -> speaker identity brackets; line2: "A -> [B]" -> arrow white,
                     // B brackets = B identity when B has a Pawn, else default white (e.g. tamed animals).
                     string line1 = $"<color=#{speakerHex}>[</color>{speakerLabel}<color=#{speakerHex}>]</color>";
 
                     Color targetColor = targetPawn != null ? PawnNameColorUtility.PawnNameColorOf(targetPawn) : Color.white;
                     string targetHex = ColorUtility.ToHtmlStringRGB(targetColor);
-                    string line2 = $"<color=#FFFFFF>-></color> <color=#{targetHex}>[</color>{targetLabel}<color=#{targetHex}>]</color>";
-
-                    float nameWidth = _nameWidthField != null
-                        ? Mathf.Max(1f, Mathf.Min((float)_nameWidthField.GetValue(message), rowRect.width))
-                        : rowRect.width;
+                    // Target NAME text uses our custom color scheme (same as history window), not white.
+                    bool vBoldOut;
+                    Color vTargetCustom = DynamicColorMod.GetPawnCustomColor(targetPawn, targetLabel, out vBoldOut);
+                    string vTargetName = $"<color=#{ColorUtility.ToHtmlStringRGB(vTargetCustom)}>{targetLabel}</color>";
+                    if (vBoldOut) vTargetName = $"<b>{vTargetName}</b>";
+                    string line2 = $"<color=#FFFFFF>-></color> <color=#{targetHex}>[</color>{vTargetName}<color=#{targetHex}>]</color>";
+                    float line1W = leftBW + speakerW + rightBW;
+                    float line2W = arrowW2 + leftBW + targetW + rightBW;
+                    float nameWidth = Mathf.Max(line1W, line2W, 20f) + 4f;
+                    if (nameWidth > rowRect.width) nameWidth = rowRect.width;
 
                     float lineHeight = rowRect.height * 0.5f;
                     if (lineHeight < 1f) lineHeight = 1f;
@@ -3291,11 +3698,12 @@ else
                     TextAnchor prevAnchor = Text.Anchor;
                     Text.Anchor = TextAnchor.UpperLeft;
 
-                    Widgets.Label(new Rect(rowRect.x, rowRect.y, nameWidth, lineHeight), line1);
-                    Widgets.Label(new Rect(rowRect.x, rowRect.y + lineHeight, nameWidth, lineHeight), line2);
+                    Widgets.Label(new Rect(rowRect.x, rowRect.y, nameWidth, lineHeight + 1f), line1);
+                    Widgets.Label(new Rect(rowRect.x, rowRect.y + lineHeight, nameWidth, lineHeight + 1f), line2);
 
                     Text.Anchor = prevAnchor;
                     Text.Font = prevFont;
+                    Text.WordWrap = wrapPrev;
 
                     return false; // skip RimTalk's own horizontal participant drawing
                 }
@@ -3303,20 +3711,8 @@ else
                 // ===== HORIZONTAL [A -> B] =====
                 // Outer brackets = speaker identity color; arrow stays white; names keep our colored labels
                 // and remain clickable (jump to pawn) via UIUtil.DrawClickablePawnName (reflection, safe fallback).
-                // NOTE: when RimTalk's "show target name" is OFF, its cache zeroes DirectionWidth/TargetWidth
-                // and sets TargetPawnInstance=null. We already restored TargetName/TargetLabel/DirectionWidth/
-                // TargetWidth/TargetPawnInstance in the DrawMessageLog prefix, but guard against a stale/zero
-                // cache anyway by re-measuring any missing width so the arrow can never visually vanish.
-                float leftBW = _leftBracketWidthField != null ? (float)_leftBracketWidthField.GetValue(message) : 0f;
-                if (leftBW <= 0f) leftBW = Text.CalcSize("[").x;
-                float speakerW = _speakerWidthField != null ? (float)_speakerWidthField.GetValue(message) : 0f;
-                if (speakerW <= 0f && !string.IsNullOrEmpty(speakerLabel)) speakerW = Text.CalcSize(speakerLabel).x;
-                float dirW = _directionWidthField != null ? (float)_directionWidthField.GetValue(message) : 0f;
-                if (dirW <= 0f) dirW = Text.CalcSize(" -> ").x;
-                float targetW = _targetWidthField != null ? (float)_targetWidthField.GetValue(message) : 0f;
-                if (targetW <= 0f && !string.IsNullOrEmpty(targetLabel)) targetW = Text.CalcSize(targetLabel).x;
-                float rightBW = _rightBracketWidthField != null ? (float)_rightBracketWidthField.GetValue(message) : 0f;
-                if (rightBW <= 0f) rightBW = Text.CalcSize("]").x;
+                // Target name color: our custom color scheme (GetPawnCustomColor), matching the history
+                // window — this is what fixes "target name always white".
 
                 GameFont hPrevFont = Text.Font;
                 TextAnchor hPrevAnchor = Text.Anchor;
@@ -3326,27 +3722,32 @@ else
                 Color prevGuiColor = GUI.color;
 
                 GUI.color = speakerColor;
-                Widgets.Label(new Rect(x, rowRect.y, leftBW, rowRect.height), "[");
-                x += leftBW;
+                Widgets.Label(new Rect(x, rowRect.y, leftBW + 2f, rowRect.height), "[");
+                x += leftBW + 1f;
 
                 GUI.color = Color.white;
-                DrawName(new Rect(x, rowRect.y, speakerW, rowRect.height), speakerLabel, speakerPawn);
+                DrawName(new Rect(x, rowRect.y, speakerW + 2f, rowRect.height), speakerLabel, speakerPawn);
                 x += speakerW;
 
                 GUI.color = Color.white;
-                Widgets.Label(new Rect(x, rowRect.y, dirW, rowRect.height), " -> ");
+                Widgets.Label(new Rect(x, rowRect.y, dirW + 2f, rowRect.height), " -> ");
                 x += dirW;
 
+                bool targetBoldOut;
+                Color targetCustomColor = DynamicColorMod.GetPawnCustomColor(targetPawn, targetLabel, out targetBoldOut);
+                string targetColoredLabel = $"<color=#{ColorUtility.ToHtmlStringRGB(targetCustomColor)}>{targetLabel}</color>";
+                if (targetBoldOut) targetColoredLabel = $"<b>{targetColoredLabel}</b>";
                 GUI.color = Color.white;
-                DrawName(new Rect(x, rowRect.y, targetW, rowRect.height), targetLabel, targetPawn);
+                DrawName(new Rect(x, rowRect.y, targetW + 2f, rowRect.height), targetColoredLabel, targetPawn);
                 x += targetW;
 
                 GUI.color = speakerColor;
-                Widgets.Label(new Rect(x, rowRect.y, rightBW, rowRect.height), "]");
+                Widgets.Label(new Rect(x, rowRect.y, rightBW + 2f, rowRect.height), "]");
 
                 GUI.color = prevGuiColor;
                 Text.Anchor = hPrevAnchor;
                 Text.Font = hPrevFont;
+                Text.WordWrap = wrapPrev;
 
                 return false; // skip RimTalk's native horizontal drawing (we re-colored it)
             }
@@ -3441,6 +3842,43 @@ else
             catch { }
         }
     }
+
+    // ===== v1.2.06: BUBBLE PRE-WRAP SANITIZER ("0555FFF" leak fix) =====
+    // RimTalk v1.4.4's SpeechBubble.ComputeDimensions(Single) wraps the RAW Text field char-by-char
+    // via PreWrapText, which is TAG-BLIND: it happily inserts '\n' INSIDE "<color=#0555FFFA>",
+    // and Unity then renders the split tag as visible hex text (player report "有bug显示0555FFF").
+    // AI models can also echo broken tags ("<color=#0555FF" without '>') straight into their reply.
+    // Fix: prefix ComputeDimensions(float) — strip ALL rich tags (well-formed AND broken) from the
+    // Text field before the original method measures/wraps it. Our own colorization writes to
+    // WrappedText AFTER wrapping (Patch_RimTalkSpeechBubbleDrawer on DrawBubbles), so nothing of
+    // ours is ever fed through PreWrapText; only AI garbage dies here.
+    public static class Patch_SpeechBubble_ComputeDimensions
+    {
+        private static FieldInfo _textField;
+
+        public static void Prefix(object __instance)
+        {
+            if (DynamicColorMod.settings == null) return;
+            try
+            {
+                if (_textField == null)
+                {
+                    _textField = AccessTools.Field(__instance.GetType(), "Text");
+                    if (_textField == null) return;
+                }
+                string raw = _textField.GetValue(__instance) as string;
+                if (string.IsNullOrEmpty(raw)) return;
+                if (raw.IndexOf('<') < 0) return; // fast path: plain text, nothing to strip
+
+                string cleaned = DynamicColorMod.RichTagRegex.Replace(raw, "");
+                cleaned = DynamicColorMod.SanitizeBrokenTags(cleaned);
+                if (cleaned != raw)
+                    _textField.SetValue(__instance, cleaned);
+            }
+            catch { }
+        }
+    }
+
     public static class Patch_TalkService_CreateInteraction
     {
         private static PropertyInfo _propTalkName;
@@ -3449,7 +3887,6 @@ else
         private static PropertyInfo _propTargetName;
         private static PropertyInfo _propTargetPawn;
         private static PropertyInfo _propParentTalkId;
-        private static bool _diagRecordLogged;
 
         public static void Postfix(Pawn pawn, object talk)
         {
@@ -3541,13 +3978,7 @@ else
                     targetName = null;
                 }
 
-                // TEMP DIAG (one-shot): dump what the record layer actually saw. Remove once resolved.
-                if (!_diagRecordLogged)
-                {
-                    _diagRecordLogged = true;
-                    Log.Warning($"[RTDC DIAG] record: speaker='{pawnName}' target='{targetName ?? "(null)"}' " +
-                        $"hasKnownTarget={hasKnownTarget} rawDia='{(rawDialogue ?? "").Substring(0, Math.Min(120, (rawDialogue ?? "").Length))}'");
-                }
+                // TEMP DIAG removed (v1.2.04): record layer verified against live logs.
 
                 DynamicColorMod.RecordToSessionHistory(pawn, pawnName, rawDialogue, recipientPawn, targetName, talkId, hasKnownTarget);
             }

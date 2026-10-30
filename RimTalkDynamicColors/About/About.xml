@@ -3,10 +3,11 @@
   <name>RimTalk DynamicColors 边缘世谭-言出多彩</name>
   <author>Maiya0126</author>
   <packageId>Maiya.RimTalkDynamicColors</packageId>
-  <modVersion>1.2.03</modVersion>
+  <modVersion>1.2.07</modVersion>
   
   <supportedVersions>
     <li>1.6</li>
+	<li>1.7</li>
   </supportedVersions>
 
   <loadAfter>

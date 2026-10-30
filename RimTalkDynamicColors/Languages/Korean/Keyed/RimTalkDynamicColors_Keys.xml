@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8" ?>
+﻿<?xml version="1.0" encoding="utf-8" ?>
 <LanguageData>
 	<RTDC_ModName>RimTalk DynamicColors</RTDC_ModName>
 	<RTDC_SettingsTitle>RimTalk DynamicColors</RTDC_SettingsTitle>
@@ -103,4 +103,16 @@
 	<RTDC_ShowDirectionalArrowVertical>Vertical Arrow Layout</RTDC_ShowDirectionalArrowVertical>
 
 	<RTDC_ShowDirectionalArrowVerticalDesc>Only shown when the main arrow is ON. Stack the name as two lines: line1 = A, line2 = arrow and B. Long names no longer compress the dialogue width. Dialogue stays on the A line.</RTDC_ShowDirectionalArrowVerticalDesc>
+	<!-- v1.2.04: settings tabs -->
+	<RTDC_Tab_Overview>Overview</RTDC_Tab_Overview>
+	<RTDC_Tab_OverviewDesc>Most-used switches: master toggle, coloring, bubble support</RTDC_Tab_OverviewDesc>
+	<RTDC_Tab_OverviewCore>Core Features</RTDC_Tab_OverviewCore>
+	<RTDC_Tab_Display>Display Layout</RTDC_Tab_Display>
+	<RTDC_Tab_DisplayDesc>Directional arrows, relation badges, hanging indents</RTDC_Tab_DisplayDesc>
+	<RTDC_Display_ArrowSection>Arrows and Badges</RTDC_Display_ArrowSection>
+	<RTDC_Display_IndentSection>Hanging Indent</RTDC_Display_IndentSection>
+	<RTDC_Tab_Colors>Colors and Styles</RTDC_Tab_Colors>
+	<RTDC_Tab_ColorsDesc>Color rules, action/kaomoji tinting, rainbow FX, symbol styles</RTDC_Tab_ColorsDesc>
+	<RTDC_Tab_Data>Data Management</RTDC_Tab_Data>
+	<RTDC_Tab_DataDesc>Custom name and keyword lists, import/clear data</RTDC_Tab_DataDesc>
 </LanguageData>
