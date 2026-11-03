@@ -311,9 +311,22 @@ public bool showDirectionalArrow = true;
         public static Pawn CurrentProcessingPawn = null;
         public static Pawn CurrentRecipientPawn = null;
         public static Harmony harmony;
-        public static string VersionString = "1.2.08";
+        public static string VersionString = "1.2.09";
 
         // ===== 版本事件记录 (仅源码记录，不参与编译/部署/git) =====
+        // 2026-11-03: v1.2.09 开发（P2 性能收尾——稳态帧整行短路）
+        //   1) RowState 整行指纹短路: (PawnName/Dialogue 字段引用, speaker, 设置标志打包,
+        //      字号, 行宽, 2秒时间桶)全部一致 → 整行跳过(拼串/测宽/测高/匹配/发布全免),
+        //      仅复用缓存的 FrameDirections 条目。时间桶保证关系/好感/最爱色等慢变输入
+        //      周期性重算；设置切换/外部写入自动失效(字段引用变化)
+        //   2) FrameDirections 条目对象复用(原每行每帧 new OverlayDirectionInfo)
+        //   3) 历史窗口 HistRowState: "[A -> B]"/"[A]" 显示串+测量+彩色标签按
+        //      (名字/收件人/badge/dim状态)缓存; 收件人颜色一并进缓存
+        //   4) DrawParticipants 竖排 line1/line2 与横排目标彩签单槽 memo
+        //   5) 气泡着色引用短路(替代每帧 Contains 标签扫描)
+        //   6) 修启动日志 RimTalk 探测(CachedMessageLine 是嵌套类型, 用 GetNestedType)
+        //   [RTDC Perf] 新增"整行"命中率指标
+        //
         // 2026-11-03: v1.2.08 开发（玩家反馈：开启本模组后每帧内存分配 ~150KB/帧，约 2 秒一次 GC 卡顿）
         //   性能优化第一阶段 P1（纯 memo/缓存，行为不变）:
         //   根因: 每帧无条件重算静态画面——断行二分(每行2次×8步Substring/CalcSize)、剥tag正则
@@ -519,14 +532,14 @@ public bool showDirectionalArrow = true;
         // GC monitor: default OFF. When ON, logs one [RTDC Perf] line every 5s of game time.
         private static long _perfBytesSnapshot = 0;
         private static int _perfFramesSnapshot = 0;
-        private static int _perfGc0, _perfGc1, _perfGc2;
         private static int _perfGc0Prev, _perfGc1Prev, _perfGc2Prev;
         private static float _perfNextLogTime = -1f;
-        private static int _perfSplitQueries, _perfSplitHits, _perfStripQueries, _perfStripHits, _perfMatchQueries, _perfMatchHits;
+        private static int _perfSplitQueries, _perfSplitHits, _perfStripQueries, _perfStripHits, _perfMatchQueries, _perfMatchHits, _perfRowQueries, _perfRowHits;
         internal static void PerfCounters_ResetTick() { } // placeholder (kept for clarity)
         public static void PerfCounter_Split(bool hit) { _perfSplitQueries++; if (hit) _perfSplitHits++; }
         public static void PerfCounter_Strip(bool hit) { _perfStripQueries++; if (hit) _perfStripHits++; }
         public static void PerfCounter_Match(bool hit) { _perfMatchQueries++; if (hit) _perfMatchHits++; }
+        public static void PerfCounter_Row(bool hit) { _perfRowQueries++; if (hit) _perfRowHits++; }
         public static void PerfMonitor_Tick()
         {
             if (settings == null || !settings.debugGcMonitor) return;
@@ -541,11 +554,11 @@ public bool showDirectionalArrow = true;
             string split = _perfSplitQueries > 0 ? (_perfSplitHits * 100 / _perfSplitQueries).ToString() + "%" : "n/a";
             string strip = _perfStripQueries > 0 ? (_perfStripHits * 100 / _perfStripQueries).ToString() + "%" : "n/a";
             string match = _perfMatchQueries > 0 ? (_perfMatchHits * 100 / _perfMatchQueries).ToString() + "%" : "n/a";
-            Log.Message($"[RTDC Perf] {frames}帧 | 分配 {kbPerFrame:F1} KB/帧 | GC(0/1/2) {g0 - _perfGc0Prev}/{g1 - _perfGc1Prev}/{g2 - _perfGc2Prev} | memo命中 断行{split} 剥tag{strip} 匹配{match}");
+            string row = _perfRowQueries > 0 ? (_perfRowHits * 100 / _perfRowQueries).ToString() + "%" : "n/a";
+            Log.Message($"[RTDC Perf] {frames}帧 | 分配 {kbPerFrame:F1} KB/帧 | GC(0/1/2) {g0 - _perfGc0Prev}/{g1 - _perfGc1Prev}/{g2 - _perfGc2Prev} | memo命中 断行{split} 剥tag{strip} 匹配{match} 整行{row}");
             _perfBytesSnapshot = bytesNow; _perfFramesSnapshot = framesNow;
             _perfGc0Prev = g0; _perfGc1Prev = g1; _perfGc2Prev = g2;
-            _perfSplitQueries = 0; _perfSplitHits = 0; _perfStripQueries = 0; _perfStripHits = 0; _perfMatchQueries = 0; _perfMatchHits = 0;
-            _perfNextLogTime = now + 5f;
+            _perfSplitQueries = 0; _perfSplitHits = 0; _perfStripQueries = 0; _perfStripHits = 0; _perfMatchQueries = 0; _perfMatchHits = 0; _perfRowQueries = 0; _perfRowHits = 0;
         }
 
 
@@ -640,6 +653,22 @@ public bool showDirectionalArrow = true;
         private static List<float> _cachedRowYPositions = new List<float>();
         private static List<string> _cachedRowHangFirst = new List<string>();
         private static List<string> _cachedRowHangRest = new List<string>();
+
+        // ===== v1.2.09 P2: history window per-row label cache =====
+        // The visible-row loop rebuilds "[A -> B]" / "[A]" plain + rich labels and re-measures them
+        // every frame. Keyed weakly by LogItem; invalidated by dim-mode/arrow settings flags.
+        private class HistRowState
+        {
+            public string NameRef; public string RecipientRef; public string Badge;
+            public int DimFlags; // 0 = normal, 1 = dimmed
+            public string DisplayName;      // "[A -> B]" plain (for measuring)
+            public string RichNoArrow;      // colored "[A]"
+            public string RichArrow;        // colored "[A -> B]"
+            public float NameWidth;
+        }
+        private static System.Runtime.CompilerServices.ConditionalWeakTable<LogItem, HistRowState> _histRowCwt =
+            new System.Runtime.CompilerServices.ConditionalWeakTable<LogItem, HistRowState>();
+
         private static float _cachedTotalHeight = 0f;
         private static int _lastHistoryCount = -1;
         private static string _lastFilterName = "";
@@ -678,11 +707,16 @@ public bool showDirectionalArrow = true;
                 string rimtalkStyle = "未检测到 RimTalk";
                 try
                 {
-                    Type t = AccessTools.TypeByName("RimTalk.UI.Overlay");
-                    if (t != null)
+                    // CachedMessageLine is a NESTED type: RimTalk.UI.Overlay.CachedMessageLine in metadata.
+                    // Probe the SpeakerLabel field on the nested type (v1.2.08 first cut guessed a
+                    // top-level namespace string and always logged LEGACY).
+                    Type overlayType = AccessTools.TypeByName("RimTalk.UI.Overlay");
+                    if (overlayType != null)
                     {
-                        FieldInfo f = AccessTools.Field(AccessTools.TypeByName(t.FullName.Replace(".Overlay", ".CachedMessageLine") ?? "RimTalk.UI.CachedMessageLine"), "SpeakerLabel");
-                        rimtalkStyle = f != null ? "RimTalk 新式缓存(SpeakerLabel, v1.4.4+适配)" : "RimTalk 旧式缓存(LEGACY)";
+                        Type rowType = overlayType.GetNestedType("CachedMessageLine", BindingFlags.Public | BindingFlags.NonPublic);
+                        rimtalkStyle = (rowType != null && AccessTools.Field(rowType, "SpeakerLabel") != null)
+                            ? "RimTalk 新式缓存(SpeakerLabel, v1.4.4+适配)"
+                            : "RimTalk 旧式缓存(LEGACY)";
                     }
                 }
                 catch { rimtalkStyle = "RimTalk 结构探测失败"; }
@@ -815,7 +849,8 @@ public bool showDirectionalArrow = true;
             _stripTagCwt = new System.Runtime.CompilerServices.ConditionalWeakTable<string, StripTagEntry>(); // no Clear() on CWT in net472
             _splitMemo.Clear();
             _hexMemo.Clear();
-            _perfSplitQueries = 0; _perfSplitHits = 0; _perfStripQueries = 0; _perfStripHits = 0; _perfMatchQueries = 0; _perfMatchHits = 0;
+            _histRowCwt = new System.Runtime.CompilerServices.ConditionalWeakTable<LogItem, HistRowState>();
+            _perfSplitQueries = 0; _perfSplitHits = 0; _perfStripQueries = 0; _perfStripHits = 0; _perfMatchQueries = 0; _perfMatchHits = 0; _perfRowQueries = 0; _perfRowHits = 0;
         }
 
         public static void ClearSessionHistory()
@@ -1764,11 +1799,51 @@ public bool showDirectionalArrow = true;
                 // ABSOLUTE GUARDRAIL: never draw a self-pointing arrow in the history log window either.
                 if (cleanRecipient == cleanPawnName) cleanRecipient = "";
 
-string displayNameStr = (settings.showDirectionalArrowInHistory && !string.IsNullOrEmpty(cleanRecipient))
-                        ? $"[{badge}{cleanPawnName} -> {cleanRecipient}]"
-                        : $"[{cleanPawnName}]";
+                // v1.2.09 P2: per-row label cache — the "[A -> B]" display string, its measurement,
+                // and the ready-to-draw rich-text labels are all pure functions of
+                // (row name, recipient, badge, dimmed, current settings flags). Rebuild only on change.
+                HistRowState h;
+                if (!_histRowCwt.TryGetValue(item, out h))
+                {
+                    h = new HistRowState();
+                    _histRowCwt.Add(item, h);
+                }
+                int hDim = isDimmed ? 1 : 0;
+                bool hArrowOn = settings.showDirectionalArrowInHistory && !string.IsNullOrEmpty(cleanRecipient);
+                if (h.NameRef != item.PawnName || h.RecipientRef != cleanRecipient || h.Badge != badge || h.DimFlags != hDim || h.DisplayName == null)
+                {
+                    h.NameRef = item.PawnName;
+                    h.RecipientRef = cleanRecipient;
+                    h.Badge = badge;
+                    h.DimFlags = hDim;
+                    h.DisplayName = hArrowOn ? $"[{badge}{cleanPawnName} -> {cleanRecipient}]" : $"[{cleanPawnName}]";
+                    h.NameWidth = Text.CalcSize(h.DisplayName).x;
+                    Color nameColorToDraw2 = isDimmed ? item.NameColor * 0.6f : item.NameColor;
+                    nameColorToDraw2.a = isDimmed ? 0.3f : 1f;
+                    Color vanillaColor2 = Color.white;
+                    if (!isDimmed && item.SpeakerPawn != null) vanillaColor2 = PawnNameColorUtility.PawnNameColorOf(item.SpeakerPawn);
+                    string nameHex2 = ToHtmlRgbCached(nameColorToDraw2);
+                    string bracketHex2 = ToHtmlRgbCached(vanillaColor2);
+                    if (hArrowOn)
+                    {
+                        bool hRecBold;
+                        Color hRecColor = GetPawnCustomColor(item.RecipientPawn, cleanRecipient, out hRecBold);
+                        if (isDimmed) hRecColor *= 0.6f;
+                        string hRecHex = ToHtmlRgbCached(hRecColor);
+                        string hRecInner = $"<color=#{hRecHex}>{cleanRecipient}</color>";
+                        if (hRecBold) hRecInner = $"<b>{hRecInner}</b>";
+                        h.RichArrow = $"<color=#{bracketHex2}>[</color><color=#{nameHex2}>{badge}{cleanPawnName}</color> <color=#{bracketHex2}>-></color> {hRecInner}<color=#{bracketHex2}>]</color>";
+                        h.RichNoArrow = null;
+                    }
+                    else
+                    {
+                        h.RichNoArrow = $"<color=#{bracketHex2}>[</color><color=#{nameHex2}>{badge}{cleanPawnName}</color><color=#{bracketHex2}>]</color>";
+                        h.RichArrow = null;
+                    }
+                }
+                string displayNameStr = h.DisplayName;
 
-                Vector2 nameSize = Text.CalcSize(displayNameStr);
+                Vector2 nameSize = new Vector2(h.NameWidth, Text.LineHeightOf(GameFont.Small));
                 float textWidth = viewWidth - (nameSize.x + 15f) - avatarSpace;
 
                 Rect lineRect = new Rect(5f, curY, viewWidth, rowHeight);
@@ -1799,27 +1874,10 @@ string displayNameStr = (settings.showDirectionalArrowInHistory && !string.IsNul
                 float firstLineH = Mathf.Max(24f, Text.LineHeightOf(GameFont.Small));
                 float nameH = settings.hangIndentHistory ? firstLineH : rowHeight;
                 Rect nameRect = new Rect(lineRect.x + avatarSpace, lineRect.y, nameSize.x + 10f, nameH);
-                Color nameColorToDraw = isDimmed ? item.NameColor * 0.6f : item.NameColor;
-                nameColorToDraw.a = isDimmed ? 0.3f : 1f;
-                Color vanillaColor = Color.white;
-                if (!isDimmed && item.SpeakerPawn != null) vanillaColor = PawnNameColorUtility.PawnNameColorOf(item.SpeakerPawn);
-                string nameHex = ToHtmlRgbCached(nameColorToDraw);
-                string bracketHex = ToHtmlRgbCached(vanillaColor);
                 GUI.color = Color.white;
 
-                if (settings.showDirectionalArrowInHistory && !string.IsNullOrEmpty(cleanRecipient) && cleanRecipient != cleanPawnName)
-                {
-                    bool isRecipientBold;
-                    Color recipientColor = GetPawnCustomColor(item.RecipientPawn, cleanRecipient, out isRecipientBold);
-                    if (isDimmed) recipientColor *= 0.6f;
-                    string recipientHex = ColorUtility.ToHtmlStringRGB(recipientColor);
-
-                    Widgets.Label(nameRect, $"<color=#{bracketHex}>[</color><color=#{nameHex}>{badge}{cleanPawnName}</color> <color=#{bracketHex}>-></color> <color=#{recipientHex}>{cleanRecipient}</color><color=#{bracketHex}>]</color>");
-                }
-                else
-                {
-                    Widgets.Label(nameRect, $"<color=#{bracketHex}>[</color><color=#{nameHex}>{cleanPawnName}</color><color=#{bracketHex}>]</color>");
-                }
+                // v1.2.09 P2: draw the cached rich label (built in the fingerprint block above).
+                Widgets.Label(nameRect, hArrowOn ? h.RichArrow : h.RichNoArrow);
 
                 // 内容文本框
                 GUI.color = isDimmed ? new Color(1f, 1f, 1f, 0.3f) : Color.white;
@@ -2841,6 +2899,49 @@ string displayNameStr = (settings.showDirectionalArrowInHistory && !string.IsNul
         private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<object, ColorizeMemo> _colorizeCwt =
             new System.Runtime.CompilerServices.ConditionalWeakTable<object, ColorizeMemo>();
 
+        // ===== v1.2.09 P2: whole-row fingerprint =====
+        // A stable row skips EVERYTHING: strip/match/colorize/publish/width-sync/height-sync.
+        // Re-validated at the end of a full recompute; CachedDirection re-published per frame.
+        private class RowState
+        {
+            public bool Valid;
+            public string RawNameRef;
+            public string DialogueFieldRef;
+            public Pawn SpeakerProbe;
+            public int SettingsFlags;
+            public float FontSize;
+            public float RowWidth;
+            public int TimeBucket;
+            public OverlayDirectionInfo CachedDirection;
+        }
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<object, RowState> _rowStateCwt =
+            new System.Runtime.CompilerServices.ConditionalWeakTable<object, RowState>();
+
+        // Layout-relevant settings packed into one comparable int: every flag that changes what the
+        // row pipeline writes (labels, widths, heights, arrows). Toggle any of these -> rows recompute.
+        internal static int CurrentLayoutFlags()
+        {
+            var s = DynamicColorMod.settings;
+            int f = 0;
+            if (s == null) return -1;
+            if (s.isGlobalEnabled) f |= 1;
+            if (s.enableChatColoring) f |= 2;
+            if (s.enableRimTalkNameColoring) f |= 4;
+            if (s.showDirectionalArrow) f |= 8;
+            if (s.showDirectionalArrowVertical) f |= 16;
+            if (s.enableRelationEffects) f |= 32;
+            if (s.hangIndentOverlay) f |= 64;
+            if (s.enableSelfTalkColor) f |= 128;
+            if (s.enableKaomojiColoring) f |= 256;
+            if (s.autoApplyFavColor) f |= 512;
+            if (s.autoApplyBold) f |= 1024;
+            if (s.useFactionColor) f |= 2048;
+            if (s.enableForNonHumans) f |= 4096;
+            if (s.enableForEnemies) f |= 8192;
+            return f;
+        }
+
+
         private static readonly Color AnnounceBgColor = new Color(0.8f, 0.5f, 0.0f, 0.18f);
         private static readonly Color AnnounceNameColor = new Color(1.0f, 0.78f, 0.2f);
         private static readonly Color AnnounceTextColor = new Color(1.0f, 0.92f, 0.65f);
@@ -3118,6 +3219,42 @@ string displayNameStr = (settings.showDirectionalArrowInHistory && !string.IsNul
                                 continue;
                             }
 
+                            // ===== v1.2.09 P2: WHOLE-ROW FINGERPRINT SHORT-CIRCUIT =====
+                            // On a stable frame NOTHING in this row's processing depends on anything but:
+                            // the row's text instances (PawnName / Dialogue FIELD content), the speaker,
+                            // our layout settings, the font size, the row width — plus slowly time-varying
+                            // inputs (relations/opinions/favorite colors) covered by a 2s time bucket.
+                            // When the fingerprint matches, every downstream product (colored labels,
+                            // segment widths, floor widths, synced line heights, FrameDirections entry) is
+                            // already sitting in the row's fields from the previous frame — skip it all.
+                            int p2Bucket = (int)(Time.unscaledTime / 2f);
+                            Pawn speakerProbe = _pawnInstField?.GetValue(msg) as Pawn;
+                            RowState rs;
+                            if (!_rowStateCwt.TryGetValue(msg, out rs))
+                            {
+                                rs = new RowState();
+                                _rowStateCwt.Add(msg, rs);
+                            }
+                            if (rs.Valid
+                                && ReferenceEquals(rs.RawNameRef, rawName)
+                                && ReferenceEquals(rs.DialogueFieldRef, _dialogueField?.GetValue(msg))
+                                && rs.SpeakerProbe == speakerProbe
+                                && rs.SettingsFlags == CurrentLayoutFlags()
+                                && rs.FontSize == GetOverlayFontSize()
+                                && rs.RowWidth == inRect.width
+                                && rs.TimeBucket == p2Bucket)
+                            {
+                                // STABLE ROW: re-publish the cached direction entry (the FrameDirections
+                                // map is cleared per frame) and skip the whole recompute.
+                                if (FrameDirectionsFrame != Time.frameCount) { FrameDirections.Clear(); FrameDirectionsFrame = Time.frameCount; }
+                                if (rs.CachedDirection != null && DynamicColorMod.settings.showDirectionalArrow)
+                                    FrameDirections[msg] = rs.CachedDirection;
+                                DynamicColorMod.PerfCounter_Row(true);
+                                continue;
+                            }
+                            DynamicColorMod.PerfCounter_Row(false);
+                            rs.Valid = false; // recompute in progress; re-validated at row end
+
                             // Strip existing rich text tags to prevent nested tag corruption!
                             // v1.2.08: reference-keyed CWT memo — no regex/allocation on stable rows.
                             string cleanRawName = DynamicColorMod.StripTagsTrimmedCached(rawName);
@@ -3283,20 +3420,25 @@ string displayNameStr = (settings.showDirectionalArrowInHistory && !string.IsNul
                             // v1.2.05: only publish when the overlay arrow toggle is ON (the consumer
                             // re-checks too, but skipping here saves per-row color lookups every frame
                             // and keeps the map semantics = "directional rows exist").
+                            // v1.2.09 P2: the entry object is cached on the RowState and REUSED (was: a
+                            // fresh OverlayDirectionInfo allocated per row per frame).
                             if (DynamicColorMod.settings.showDirectionalArrow &&
                                 (recipientPawn != null || !string.IsNullOrEmpty(cleanRecipientName)))
                             {
                                 bool badgeOut;
                                 Color speakCol = DynamicColorMod.GetPawnCustomColor(speaker, cleanRawName, out badgeOut);
-                                FrameDirections[msg] = new OverlayDirectionInfo
-                                {
-                                    TargetPawn = recipientPawn,
-                                    TargetName = cleanRecipientName,
-                                    Badge = (DynamicColorMod.settings.enableRelationEffects && speaker != null && recipientPawn != null)
-                                        ? DynamicColorMod.GetRelationshipPrefix(speaker, recipientPawn)
-                                        : "",
-                                    SpeakerHex = DynamicColorMod.ToHtmlRgbCached(speakCol)
-                                };
+                                if (rs.CachedDirection == null) rs.CachedDirection = new OverlayDirectionInfo();
+                                rs.CachedDirection.TargetPawn = recipientPawn;
+                                rs.CachedDirection.TargetName = cleanRecipientName;
+                                rs.CachedDirection.Badge = (DynamicColorMod.settings.enableRelationEffects && speaker != null && recipientPawn != null)
+                                    ? DynamicColorMod.GetRelationshipPrefix(speaker, recipientPawn)
+                                    : "";
+                                rs.CachedDirection.SpeakerHex = DynamicColorMod.ToHtmlRgbCached(speakCol);
+                                FrameDirections[msg] = rs.CachedDirection;
+                            }
+                            else
+                            {
+                                rs.CachedDirection = null;
                             }
 
                             if (!DynamicColorMod.settings.isGlobalEnabled)
@@ -3641,6 +3783,19 @@ else
 
                                 SetFloatFieldIfChanged(_lineHeightField, msg, syncedLineHeight);
                             }
+
+                            // ===== v1.2.09 P2: row fully recomputed -> validate the fingerprint for
+                            // next frame's short-circuit. Any later external write to the row's fields
+                            // (RimTalk rebuild, another addon) changes the Dialogue field reference and
+                            // invalidates us automatically.
+                            rs.RawNameRef = rawName;
+                            rs.DialogueFieldRef = _dialogueField?.GetValue(msg) as string;
+                            rs.SpeakerProbe = speakerProbe;
+                            rs.SettingsFlags = CurrentLayoutFlags();
+                            rs.FontSize = GetOverlayFontSize();
+                            rs.RowWidth = inRect.width;
+                            rs.TimeBucket = p2Bucket;
+                            rs.Valid = true;
                         }
 
                         // ===== [OVERLAY HANGING INDENT RENDERER] =====
@@ -3841,6 +3996,43 @@ else
         private static MethodInfo _drawClickableNameMethod;
         private static readonly Regex RichTagStripRegex = new Regex("<.*?>", RegexOptions.Compiled);
 
+        // v1.2.09 P2: single-slot memo for the horizontal target label (built per row per frame).
+        private static string _memoTargetRef, _memoTargetHex;
+        private static bool _memoTargetBold;
+        private static string _memoTargetLabel;
+        private static string MemoTargetLabel(string targetLabel, Color color, bool bold)
+        {
+            string hex = DynamicColorMod.ToHtmlRgbCached(color);
+            if (ReferenceEquals(_memoTargetRef, targetLabel) && _memoTargetHex == hex && _memoTargetBold == bold)
+                return _memoTargetLabel;
+            _memoTargetRef = targetLabel; _memoTargetHex = hex; _memoTargetBold = bold;
+            _memoTargetLabel = $"<color=#{hex}>{targetLabel}</color>";
+            if (bold) _memoTargetLabel = $"<b>{_memoTargetLabel}</b>";
+            return _memoTargetLabel;
+        }
+
+        // v1.2.09 P2: single-slot memo for the vertical two-line layout "[A]" / "-> [B]".
+        private static string _memoVSpeakerRef, _memoVSpeakerHex, _memoVTargetRef, _memoVTargetHex, _memoVTargetHexCustom, _memoVLine1, _memoVLine2;
+        private static bool _memoVBold;
+        private static string MemoVerticalLines(string speakerLabel, string speakerHex, string targetLabel, string targetHex, string targetHexCustom, bool bold, out string line2)
+        {
+            if (ReferenceEquals(_memoVSpeakerRef, speakerLabel) && _memoVSpeakerHex == speakerHex
+                && ReferenceEquals(_memoVTargetRef, targetLabel) && _memoVTargetHex == targetHex
+                && _memoVTargetHexCustom == targetHexCustom && _memoVBold == bold)
+            {
+                line2 = _memoVLine2;
+                return _memoVLine1;
+            }
+            _memoVSpeakerRef = speakerLabel; _memoVSpeakerHex = speakerHex;
+            _memoVTargetRef = targetLabel; _memoVTargetHex = targetHex; _memoVTargetHexCustom = targetHexCustom; _memoVBold = bold;
+            _memoVLine1 = $"<color=#{speakerHex}>[</color>{speakerLabel}<color=#{speakerHex}>]</color>";
+            string vTargetName = $"<color=#{targetHexCustom}>{targetLabel}</color>";
+            if (bold) vTargetName = $"<b>{vTargetName}</b>";
+            _memoVLine2 = $"<color=#FFFFFF>-></color> <color=#{targetHex}>[</color>{vTargetName}<color=#{targetHex}>]</color>";
+            line2 = _memoVLine2;
+            return _memoVLine1;
+        }
+
         private static void DrawName(Rect rect, string label, Pawn pawn)
         {
             if (_drawClickableNameMethod != null)
@@ -3995,16 +4187,14 @@ else
                 {
                     // line1: "[A]" -> speaker identity brackets; line2: "A -> [B]" -> arrow white,
                     // B brackets = B identity when B has a Pawn, else default white (e.g. tamed animals).
-                    string line1 = $"<color=#{speakerHex}>[</color>{speakerLabel}<color=#{speakerHex}>]</color>";
-
+                    // v1.2.09 P2: both lines memoized (single slot — one vertical row drawn per call).
                     Color targetColor = targetPawn != null ? PawnNameColorUtility.PawnNameColorOf(targetPawn) : Color.white;
                     string targetHex = DynamicColorMod.ToHtmlRgbCached(targetColor);
-                    // Target NAME text uses our custom color scheme (same as history window), not white.
                     bool vBoldOut;
                     Color vTargetCustom = DynamicColorMod.GetPawnCustomColor(targetPawn, targetLabel, out vBoldOut);
-                    string vTargetName = $"<color=#{DynamicColorMod.ToHtmlRgbCached(vTargetCustom)}>{targetLabel}</color>";
-                    if (vBoldOut) vTargetName = $"<b>{vTargetName}</b>";
-                    string line2 = $"<color=#FFFFFF>-></color> <color=#{targetHex}>[</color>{vTargetName}<color=#{targetHex}>]</color>";
+                    string vTargetHexCustom = DynamicColorMod.ToHtmlRgbCached(vTargetCustom);
+                    string line1 = MemoVerticalLines(speakerLabel, speakerHex, targetLabel, targetHex, vTargetHexCustom, vBoldOut, out string line2);
+
                     float line1W = leftBW + speakerW + rightBW;
                     float line2W = arrowW2 + leftBW + targetW + rightBW;
                     float nameWidth = Mathf.Max(line1W, line2W, 20f) + 4f;
@@ -4037,6 +4227,11 @@ else
                 TextAnchor hPrevAnchor = Text.Anchor;
                 Text.Anchor = TextAnchor.UpperLeft;
 
+                // v1.2.09 P2: target colored label memo (per target label instance + bold flag +
+                // target color). The horizontal path builds this string every frame per row.
+                bool targetBoldOut;
+                Color targetCustomColor = DynamicColorMod.GetPawnCustomColor(targetPawn, targetLabel, out targetBoldOut);
+                string targetColoredLabel = MemoTargetLabel(targetLabel, targetCustomColor, targetBoldOut);
                 float x = rowRect.x;
                 Color prevGuiColor = GUI.color;
 
@@ -4052,10 +4247,6 @@ else
                 Widgets.Label(new Rect(x, rowRect.y, dirW + 2f, rowRect.height), " -> ");
                 x += dirW;
 
-                bool targetBoldOut;
-                Color targetCustomColor = DynamicColorMod.GetPawnCustomColor(targetPawn, targetLabel, out targetBoldOut);
-                string targetColoredLabel = $"<color=#{DynamicColorMod.ToHtmlRgbCached(targetCustomColor)}>{targetLabel}</color>";
-                if (targetBoldOut) targetColoredLabel = $"<b>{targetColoredLabel}</b>";
                 GUI.color = Color.white;
                 DrawName(new Rect(x, rowRect.y, targetW + 2f, rowRect.height), targetColoredLabel, targetPawn);
                 x += targetW;
@@ -4091,6 +4282,12 @@ else
         private static FieldInfo _pawnField;
         private static FieldInfo _isAnnouncementField;
 
+        // v1.2.09 P2: remember what we already colored per bubble (weak, keyed by bubble object).
+        // The Contains-tag guard already skips colored text, but it still SCANS every frame; a
+        // reference check is cheaper and survives RimTalk rewriting WrappedText (ref changes).
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<object, object> _coloredBubbles =
+            new System.Runtime.CompilerServices.ConditionalWeakTable<object, object>();
+
         public static void Prefix()
         {
             if (DynamicColorMod.settings == null ||
@@ -4125,7 +4322,14 @@ else
                     if (string.IsNullOrEmpty(wrapped)) continue;
 
                     // Already colored on a previous frame (or generated by RimTalk with rich tags) -> skip.
-                    if (wrapped.Contains("<color=") || wrapped.Contains("<b>")) continue;
+                    // v1.2.09 P2: reference check first (cheaper than scanning for tags); falls back to
+                    // the tag scan for text colored by someone else / legacy writes.
+                    if (_coloredBubbles.TryGetValue(bubble, out object doneRef) && ReferenceEquals(doneRef, wrapped)) continue;
+                    if (wrapped.Contains("<color=") || wrapped.Contains("<b>"))
+                    {
+                        _coloredBubbles.Add(bubble, wrapped);
+                        continue;
+                    }
 
                     Pawn pawn = _pawnField?.GetValue(bubble) as Pawn;
 
@@ -4156,6 +4360,8 @@ else
                     {
                         _wrappedTextField.SetValue(bubble, colored);
                     }
+                    _coloredBubbles.Remove(bubble); // CWT on net472 lacks CreateOrReplace; re-add below
+                    _coloredBubbles.Add(bubble, colored);
                 }
             }
             catch { }
