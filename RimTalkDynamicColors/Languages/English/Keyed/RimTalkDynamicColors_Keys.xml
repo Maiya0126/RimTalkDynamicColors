@@ -2,6 +2,8 @@
 <LanguageData>
 	<RTDC_ModName>RimTalk DynamicColors</RTDC_ModName>
 	<RTDC_SettingsTitle>RimTalk DynamicColors</RTDC_SettingsTitle>
+	<RTDC_DebugGcMonitor>Performance Monitor Log (Debug)</RTDC_DebugGcMonitor>
+	<RTDC_DebugGcMonitorDesc>When enabled, logs a performance stats line every 5 seconds (memory allocation per frame, GC counts, cache hit rates) for troubleshooting. Keep it off during normal play. Added in v1.2.08.</RTDC_DebugGcMonitorDesc>
 	<RTDC_EnableNativeBubbleSupport>Native Bubble Support</RTDC_EnableNativeBubbleSupport>
 	<RTDC_HangIndentHistory>History Hanging Indent</RTDC_HangIndentHistory>
 	<RTDC_HangIndentHistoryDesc>When enabled, the first line of each message starts after the name, and wrapped lines align back to the name's left edge for cleaner reading. Enabled by default.</RTDC_HangIndentHistoryDesc>

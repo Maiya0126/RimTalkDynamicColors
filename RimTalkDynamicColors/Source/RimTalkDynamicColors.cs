@@ -132,6 +132,9 @@ public bool showDirectionalArrow = true;
         public bool enableRainbowEffect = true;
         public bool enableBlackWhiteEffect = true;
 
+        // v1.2.08: perf diagnostics — logs [RTDC Perf] lines (KB/frame, GC counts, memo hit rates) every 5s.
+        public bool debugGcMonitor = false;
+
         private Dictionary<string, StyleData> _combinedCache;
         private Regex _cachedRegexPattern;
         private float _lastRebuildTime = float.MinValue;
@@ -293,6 +296,7 @@ public bool showDirectionalArrow = true;
 
             Scribe_Values.Look(ref enableRainbowEffect, "enableRainbowEffect", true);
             Scribe_Values.Look(ref enableBlackWhiteEffect, "enableBlackWhiteEffect", true);
+            Scribe_Values.Look(ref debugGcMonitor, "debugGcMonitor", false);
 
             if (Scribe.mode == LoadSaveMode.PostLoadInit) RebuildCache();
         }
@@ -307,9 +311,25 @@ public bool showDirectionalArrow = true;
         public static Pawn CurrentProcessingPawn = null;
         public static Pawn CurrentRecipientPawn = null;
         public static Harmony harmony;
-        public static string VersionString = "1.2.07";
+        public static string VersionString = "1.2.08";
 
         // ===== 版本事件记录 (仅源码记录，不参与编译/部署/git) =====
+        // 2026-11-03: v1.2.08 开发（玩家反馈：开启本模组后每帧内存分配 ~150KB/帧，约 2 秒一次 GC 卡顿）
+        //   性能优化第一阶段 P1（纯 memo/缓存，行为不变）:
+        //   根因: 每帧无条件重算静态画面——断行二分(每行2次×8步Substring/CalcSize)、剥tag正则
+        //     重复跑、拼好的彩串每帧重建再比较、反射Invoke每帧分配参数数组、new GUIContent等
+        //   修复:
+        //     1) StripTagsCached: 按字符串引用键控的 CWT memo，覆盖所有热点剥tag点
+        //     2) SplitRichTextFirstLine memo: (文本引用,宽度,字号)键控，稳态帧二分完全消失
+        //     3) 对话着色前置短路: 每行记住上次写入串，ReferenceEquals命中跳过剥取/清理/重着色
+        //     4) 匹配 memo: 每行缓存 SessionHistory 匹配结果，文本引用失效才 4-pass 重扫
+        //     5) GetOverlayFontSize/ShowGroupColors 帧缓存(照抄 GetRimTalkPlayerName 模式)
+        //     6) 常量符号宽度缓存([ ] -> 于字号) + 共享 GUIContent + hex ToHtmlStringRGB memo
+        //     7) _colorizeMemo 改 LRU 淘汰(原"满96全清"会周期性丢失全部命中)
+        //     8) _nameToPawnCache 失效修复: 换图/每60s清空(修 pawn 死亡/重命名后返回旧引用)
+        //     9) 诊断: GC监控开关(默认关,每5s一行[RTDC Perf]) + LogThrottle.ErrorOnce + 启动状态日志
+        //   保留 Interaction Bubbles 检测(仅启动时跑一次,零每帧开销; IB玩家仍需要兼容路径)
+        //
         // 2026-09-04: v1.2.03 成功上传 Steam 创意工坊
         //   事件: 修复横向 [A->B] 在 RimTalk 关闭"显示目标名称"时箭头消失/目标名不可点击
         //
@@ -419,6 +439,116 @@ public bool showDirectionalArrow = true;
 
         internal static readonly Regex RichTagRegex = new Regex("<.*?>", RegexOptions.Compiled);
 
+        // ===== v1.2.08 P1 性能基建 =====
+        // 剥 tag 是热路径里最高频的分配源（每行每帧 3-6 处 RichTagRegex.Replace）。按字符串"引用"
+        // 键控的 CWT memo：RimTalk 缓存行字段里的串是同一实例反复读出（未变即同引用），命中即
+        // 零分配零正则。串被替换写字段后引用变化 → 自动 miss → 重算。CWT 弱引用随宿主回收。
+        private static System.Runtime.CompilerServices.ConditionalWeakTable<string, StripTagEntry> _stripTagCwt =
+            new System.Runtime.CompilerServices.ConditionalWeakTable<string, StripTagEntry>();
+        private class StripTagEntry { public string stripped; public string trimmed; }
+        private static StripTagEntry GetStripEntry(string s)
+        {
+            StripTagEntry e;
+            bool hit = _stripTagCwt.TryGetValue(s, out e);
+            if (settings != null && settings.debugGcMonitor) PerfCounter_Strip(hit);
+            if (!hit)
+            {
+                string raw = RichTagRegex.Replace(s, "");
+                e = new StripTagEntry { stripped = raw, trimmed = raw.Trim() };
+                _stripTagCwt.Add(s, e);
+            }
+            return e;
+        }
+        /// <summary>StripTags with reference-keyed memo (hot path). Use for repeated strips of the same instance.</summary>
+        public static string StripTagsCached(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return s ?? "";
+            if (s.IndexOf('<') < 0) return s; // fast path: nothing to strip, no memo entry
+            return GetStripEntry(s).stripped;
+        }
+        /// <summary>StripTags+Trim with reference-keyed memo (hot path).</summary>
+        public static string StripTagsTrimmedCached(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            if (s.IndexOf('<') < 0) return s.Trim(); // Trim can still allocate on mismatch; acceptable (rare path)
+            return GetStripEntry(s).trimmed;
+        }
+
+        // Shared GUIContent: MeasureTextWidth/CalcHeight wrappers used to 'new GUIContent' per call.
+        private static readonly GUIContent _sharedGuiContent = new GUIContent();
+
+        // Constant symbol widths keyed by font size (re-measured only when OverlayFontSize changes).
+        private static float _cachedBracketFontSize = -1f;
+        private static float _cachedWLeftBracket, _cachedWRightBracket, _cachedWArrowSpaced, _cachedWArrowPlain;
+        internal static void RefreshSymbolWidths(float fontSize)
+        {
+            if (Mathf.Approximately(_cachedBracketFontSize, fontSize)) return;
+            _cachedBracketFontSize = fontSize;
+            _cachedWLeftBracket = Text.CalcSize("[").x;
+            _cachedWRightBracket = Text.CalcSize("]").x;
+            _cachedWArrowSpaced = Text.CalcSize(" -> ").x;
+            _cachedWArrowPlain = Text.CalcSize("->").x;
+        }
+        public static float WLeftBracket { get { RefreshSymbolWidths(Text.fontStyles[(int)GameFont.Small].fontSize); return _cachedWLeftBracket; } }
+        public static float WRightBracket { get { RefreshSymbolWidths(Text.fontStyles[(int)GameFont.Small].fontSize); return _cachedWRightBracket; } }
+        public static float WArrowSpaced { get { RefreshSymbolWidths(Text.fontStyles[(int)GameFont.Small].fontSize); return _cachedWArrowSpaced; } }
+        public static float WArrowPlain { get { RefreshSymbolWidths(Text.fontStyles[(int)GameFont.Small].fontSize); return _cachedWArrowPlain; } }
+
+        // hex string memo: ToHtmlStringRGB allocates a new string every call; colors repeat heavily.
+        private static readonly Dictionary<Color32, string> _hexMemo = new Dictionary<Color32, string>();
+        public static string ToHtmlRgbCached(Color c)
+        {
+            string v;
+            var key = (Color32)c;
+            if (!_hexMemo.TryGetValue(key, out v))
+            {
+                if (_hexMemo.Count > 256) _hexMemo.Clear();
+                v = ColorUtility.ToHtmlStringRGB(c);
+                _hexMemo[key] = v;
+            }
+            return v;
+        }
+
+        // ===== v1.2.08 诊断: 节流错误日志 + GC 监控 =====
+        private static readonly HashSet<string> _loggedOnceKeys = new HashSet<string>();
+        public static void ErrorOnce(string key, string message)
+        {
+            if (_loggedOnceKeys.Add(key)) Log.Error("[RimTalk DynamicColors] " + message);
+        }
+
+        // GC monitor: default OFF. When ON, logs one [RTDC Perf] line every 5s of game time.
+        private static long _perfBytesSnapshot = 0;
+        private static int _perfFramesSnapshot = 0;
+        private static int _perfGc0, _perfGc1, _perfGc2;
+        private static int _perfGc0Prev, _perfGc1Prev, _perfGc2Prev;
+        private static float _perfNextLogTime = -1f;
+        private static int _perfSplitQueries, _perfSplitHits, _perfStripQueries, _perfStripHits, _perfMatchQueries, _perfMatchHits;
+        internal static void PerfCounters_ResetTick() { } // placeholder (kept for clarity)
+        public static void PerfCounter_Split(bool hit) { _perfSplitQueries++; if (hit) _perfSplitHits++; }
+        public static void PerfCounter_Strip(bool hit) { _perfStripQueries++; if (hit) _perfStripHits++; }
+        public static void PerfCounter_Match(bool hit) { _perfMatchQueries++; if (hit) _perfMatchHits++; }
+        public static void PerfMonitor_Tick()
+        {
+            if (settings == null || !settings.debugGcMonitor) return;
+            float now = Time.unscaledTime;
+            if (_perfNextLogTime < 0f) { _perfNextLogTime = now + 5f; _perfBytesSnapshot = GC.GetTotalMemory(false); _perfFramesSnapshot = Time.frameCount; _perfGc0Prev = GC.CollectionCount(0); _perfGc1Prev = GC.CollectionCount(1); _perfGc2Prev = GC.CollectionCount(2); return; }
+            if (now < _perfNextLogTime) return;
+            long bytesNow = GC.GetTotalMemory(false);
+            int framesNow = Time.frameCount;
+            int g0 = GC.CollectionCount(0), g1 = GC.CollectionCount(1), g2 = GC.CollectionCount(2);
+            int frames = Mathf.Max(1, framesNow - _perfFramesSnapshot);
+            float kbPerFrame = (bytesNow - _perfBytesSnapshot) / 1024f / frames;
+            string split = _perfSplitQueries > 0 ? (_perfSplitHits * 100 / _perfSplitQueries).ToString() + "%" : "n/a";
+            string strip = _perfStripQueries > 0 ? (_perfStripHits * 100 / _perfStripQueries).ToString() + "%" : "n/a";
+            string match = _perfMatchQueries > 0 ? (_perfMatchHits * 100 / _perfMatchQueries).ToString() + "%" : "n/a";
+            Log.Message($"[RTDC Perf] {frames}帧 | 分配 {kbPerFrame:F1} KB/帧 | GC(0/1/2) {g0 - _perfGc0Prev}/{g1 - _perfGc1Prev}/{g2 - _perfGc2Prev} | memo命中 断行{split} 剥tag{strip} 匹配{match}");
+            _perfBytesSnapshot = bytesNow; _perfFramesSnapshot = framesNow;
+            _perfGc0Prev = g0; _perfGc1Prev = g1; _perfGc2Prev = g2;
+            _perfSplitQueries = 0; _perfSplitHits = 0; _perfStripQueries = 0; _perfStripHits = 0; _perfMatchQueries = 0; _perfMatchHits = 0;
+            _perfNextLogTime = now + 5f;
+        }
+
+
         // ===== v1.2.07: BOLD-AWARE NAME WIDTH MEASUREMENT =====
         // Root cause of "dialogue text presses onto the bold name" (player report with screenshot):
         // Verse.Text.CalcSize does text.StripTags() and measures at the CURRENT font style's weight,
@@ -439,7 +569,8 @@ public bool showDirectionalArrow = true;
                 style = Text.CurFontStyle;
                 prevStyle = style.fontStyle;
                 style.fontStyle = FontStyle.Bold;
-                return style.CalcSize(new GUIContent(text)).x;
+                _sharedGuiContent.text = text;
+                return style.CalcSize(_sharedGuiContent).x;
             }
             catch
             {
@@ -453,6 +584,13 @@ public bool showDirectionalArrow = true;
 
         // Width of "[", "]" and " -> " with the same safety pad we give every segment.
         public const float SegmentSafetyPad = 2f;
+
+        // v1.2.08: shared-GUIContent CalcHeight (was 'new GUIContent' per call in the hot loop).
+        public static float CalcHeightShared(string text, float width)
+        {
+            _sharedGuiContent.text = text;
+            return Text.CurFontStyle.CalcHeight(_sharedGuiContent, width);
+        }
 
         // v1.2.06: AI models sometimes echo partial/broken rich-text tags into their reply (e.g.
         // "<color=#0555FF" with no '>', or a lone "0555FFF>" fragment). RimTalk's bubble wrapper
@@ -527,7 +665,30 @@ public bool showDirectionalArrow = true;
             LongEventHandler.ExecuteWhenFinished(() => {
                 TryPatchInteractionBubbles();
                 TryPatchRimTalkSafe();
+                LogStartupState();
             });
+        }
+
+        // v1.2.08: one-shot startup diagnostics — which RimTalk variant we adapted to, whether
+        // Interaction Bubbles was patched, and the memo capacities. Runs once after mods load.
+        private static void LogStartupState()
+        {
+            try
+            {
+                string rimtalkStyle = "未检测到 RimTalk";
+                try
+                {
+                    Type t = AccessTools.TypeByName("RimTalk.UI.Overlay");
+                    if (t != null)
+                    {
+                        FieldInfo f = AccessTools.Field(AccessTools.TypeByName(t.FullName.Replace(".Overlay", ".CachedMessageLine") ?? "RimTalk.UI.CachedMessageLine"), "SpeakerLabel");
+                        rimtalkStyle = f != null ? "RimTalk 新式缓存(SpeakerLabel, v1.4.4+适配)" : "RimTalk 旧式缓存(LEGACY)";
+                    }
+                }
+                catch { rimtalkStyle = "RimTalk 结构探测失败"; }
+                Log.Message($"[RTDC] v{VersionString} 启动 | {rimtalkStyle} | InteractionBubbles: {(hasBubblesMod ? "已挂接" : "未安装")} | memo: colorize {ColorizeMemoCapacity} split 64 hex 256 strip CWT");
+            }
+            catch { }
         }
 
         private void TryPatchRimTalkSafe()
@@ -648,7 +809,13 @@ public bool showDirectionalArrow = true;
         public static void ClearCaches()
         {
             _nameToPawnCache.Clear();
+            _nameToPawnCacheTime = -9999f;
             _colorizeMemo.Clear();
+            _colorizeLru.Clear();
+            _stripTagCwt = new System.Runtime.CompilerServices.ConditionalWeakTable<string, StripTagEntry>(); // no Clear() on CWT in net472
+            _splitMemo.Clear();
+            _hexMemo.Clear();
+            _perfSplitQueries = 0; _perfSplitHits = 0; _perfStripQueries = 0; _perfStripHits = 0; _perfMatchQueries = 0; _perfMatchHits = 0;
         }
 
         public static void ClearSessionHistory()
@@ -694,7 +861,7 @@ public bool showDirectionalArrow = true;
             if (pawn == null && !string.IsNullOrEmpty(pawnName))
             {
                 string playerName = Patch_DrawMessageLog_Manual.GetRimTalkPlayerName();
-                if (!string.IsNullOrEmpty(playerName) && RichTagRegex.Replace(pawnName, "").Trim() == playerName)
+                if (!string.IsNullOrEmpty(playerName) && StripTagsTrimmedCached(pawnName) == playerName)
                 {
                     return new Color(1f, 0.85f, 0.4f); // RimTalk native player/user color
                 }
@@ -853,10 +1020,18 @@ public bool showDirectionalArrow = true;
             return ColorizeString(input);
         }
 
+        // v1.2.08: name->pawn cache now expires (was unbounded — dead/renamed pawns kept returning
+        // stale references). 60s TTL + cleared on map change (MapComp tick below) and ClearCaches().
+        private static float _nameToPawnCacheTime = -9999f;
         public static Pawn FindPawnByName(string name)
         {
             if (string.IsNullOrEmpty(name)) return null;
-            string cleanName = RichTagRegex.Replace(name, "");
+            string cleanName = StripTagsCached(name);
+            if (Time.unscaledTime - _nameToPawnCacheTime > 60f)
+            {
+                _nameToPawnCache.Clear();
+                _nameToPawnCacheTime = Time.unscaledTime;
+            }
             if (_nameToPawnCache.TryGetValue(cleanName, out Pawn cachedPawn)) return cachedPawn;
             if (Current.ProgramState != ProgramState.Playing || Current.Game == null || Current.Game.Maps == null) return null;
             var pawns = PawnsFinder.AllMapsCaravansAndTravellingTransporters_Alive;
@@ -871,15 +1046,31 @@ public bool showDirectionalArrow = true;
         // Bounded memo for the overlay dialogue path: the same plain text is re-colored every GUI frame
         // (the cache line persists between frames), so cache input->output to avoid re-running the
         // keyword regex + bracket walk per frame. Cleared on settings rebuild (RebuildCache).
+        // v1.2.08: switched from "clear-all-at-96" to LRU eviction — the old scheme periodically lost
+        // EVERY hit at once and re-colored the whole overlay in a single frame (allocation spike).
+        private static readonly LinkedList<string> _colorizeLru = new LinkedList<string>();
         private static readonly Dictionary<string, string> _colorizeMemo = new Dictionary<string, string>();
+        private const int ColorizeMemoCapacity = 96;
 
         public static string ColorizeStringCached(string plainInput)
         {
             if (string.IsNullOrEmpty(plainInput)) return plainInput;
-            if (_colorizeMemo.TryGetValue(plainInput, out string cached)) return cached;
+            string cached;
+            if (_colorizeMemo.TryGetValue(plainInput, out cached))
+            {
+                var node = _colorizeLru.FindLast(plainInput); // O(n) but n<=96, only on hit
+                if (node != null) { _colorizeLru.Remove(node); _colorizeLru.AddLast(plainInput); }
+                return cached;
+            }
             string output = ColorizeString(plainInput);
-            if (_colorizeMemo.Count > 96) _colorizeMemo.Clear();
+            if (_colorizeMemo.Count >= ColorizeMemoCapacity)
+            {
+                string evict = _colorizeLru.First.Value;
+                _colorizeLru.RemoveFirst();
+                _colorizeMemo.Remove(evict);
+            }
             _colorizeMemo[plainInput] = output;
+            _colorizeLru.AddLast(plainInput);
             return output;
         }
 
@@ -1321,8 +1512,35 @@ public bool showDirectionalArrow = true;
         /// 悬挂缩进断行（参考 RimTuber 弹幕窗）：把富文本 text 按 firstWidth 截出首行，剩余行放入 rest，
         /// 并在截断处自动补齐/重开未闭合的富文本标签，防止断行破坏 rich text。
         /// 严格处理 '\n'：首行绝不能包含换行符；若文本含换行，以第一行换行为硬性边界，杜绝第二行被覆盖遮挡。
+        /// v1.2.08: memo 包装——同一文本引用+宽度+字号重复查询（每帧固定 2 次/行）直接返回缓存结果，
+        /// 二分断行（8×Substring/CalcSize）在稳态帧完全消失。文本被重写后引用变化自动失效。
         /// </summary>
+        private static readonly Dictionary<string, object[]> _splitMemo = new Dictionary<string, object[]>();
         public static void SplitRichTextFirstLine(string richText, float firstWidth, out string firstLine, out string rest)
+        {
+            if (!string.IsNullOrEmpty(richText))
+            {
+                object[] slot;
+                if (_splitMemo.TryGetValue(richText, out slot))
+                {
+                    if ((float)slot[1] == firstWidth && (float)slot[2] == Text.fontStyles[(int)GameFont.Small].fontSize)
+                    {
+                        firstLine = (string)slot[3];
+                        rest = (string)slot[4];
+                        PerfCounter_Split(true);
+                        return;
+                    }
+                }
+                SplitRichTextFirstLineCore(richText, firstWidth, out firstLine, out rest);
+                if (_splitMemo.Count > 64) _splitMemo.Clear();
+                _splitMemo[richText] = new object[] { null, firstWidth, (float)Text.fontStyles[(int)GameFont.Small].fontSize, firstLine, rest };
+                return;
+            }
+            firstLine = richText ?? "";
+            rest = null;
+        }
+
+        private static void SplitRichTextFirstLineCore(string richText, float firstWidth, out string firstLine, out string rest)
         {
             firstLine = richText ?? "";
             rest = null;
@@ -1446,8 +1664,8 @@ public bool showDirectionalArrow = true;
                     {
                         badge = GetRelationshipPrefix(item.SpeakerPawn, item.RecipientPawn);
                     }
-                    string cleanPawnName = RichTagRegex.Replace(item.PawnName, "").Trim();
-                    string cleanRecipient = string.IsNullOrEmpty(item.RecipientName) ? "" : RichTagRegex.Replace(item.RecipientName, "").Trim();
+                    string cleanPawnName = StripTagsTrimmedCached(item.PawnName);
+                    string cleanRecipient = string.IsNullOrEmpty(item.RecipientName) ? "" : StripTagsTrimmedCached(item.RecipientName);
 
                     string displayNameStr = (settings.showDirectionalArrowInHistory && !string.IsNullOrEmpty(cleanRecipient))
                         ? $"[{badge}{cleanPawnName} -> {cleanRecipient}]"
@@ -1540,8 +1758,8 @@ public bool showDirectionalArrow = true;
                 {
                     badge = GetRelationshipPrefix(item.SpeakerPawn, item.RecipientPawn);
                 }
-                string cleanPawnName = RichTagRegex.Replace(item.PawnName, "").Trim();
-                string cleanRecipient = string.IsNullOrEmpty(item.RecipientName) ? "" : RichTagRegex.Replace(item.RecipientName, "").Trim();
+                string cleanPawnName = StripTagsTrimmedCached(item.PawnName);
+                string cleanRecipient = string.IsNullOrEmpty(item.RecipientName) ? "" : StripTagsTrimmedCached(item.RecipientName);
 
                 // ABSOLUTE GUARDRAIL: never draw a self-pointing arrow in the history log window either.
                 if (cleanRecipient == cleanPawnName) cleanRecipient = "";
@@ -1585,8 +1803,8 @@ string displayNameStr = (settings.showDirectionalArrowInHistory && !string.IsNul
                 nameColorToDraw.a = isDimmed ? 0.3f : 1f;
                 Color vanillaColor = Color.white;
                 if (!isDimmed && item.SpeakerPawn != null) vanillaColor = PawnNameColorUtility.PawnNameColorOf(item.SpeakerPawn);
-                string nameHex = ColorUtility.ToHtmlStringRGB(nameColorToDraw);
-                string bracketHex = ColorUtility.ToHtmlStringRGB(vanillaColor);
+                string nameHex = ToHtmlRgbCached(nameColorToDraw);
+                string bracketHex = ToHtmlRgbCached(vanillaColor);
                 GUI.color = Color.white;
 
                 if (settings.showDirectionalArrowInHistory && !string.IsNullOrEmpty(cleanRecipient) && cleanRecipient != cleanPawnName)
@@ -1791,6 +2009,11 @@ string displayNameStr = (settings.showDirectionalArrowInHistory && !string.IsNul
                 Window existing = Find.WindowStack.WindowOfType<RimTalkHistoryWindow>();
                 if (existing != null) existing.Close(); else Find.WindowStack.Add(new RimTalkHistoryWindow());
             }
+
+            listing.GapLine(6f);
+
+            // v1.2.08: perf diagnostics toggle (default OFF) — [RTDC Perf] log line every 5s.
+            listing.CheckboxLabeled("RTDC_DebugGcMonitor".Translate(), ref settings.debugGcMonitor, "RTDC_DebugGcMonitorDesc".Translate());
 
             listing.GapLine(6f);
             Text.Font = GameFont.Tiny;
@@ -2316,7 +2539,7 @@ string displayNameStr = (settings.showDirectionalArrowInHistory && !string.IsNul
                             badge = GetRelationshipPrefix(msg.SpeakerPawn, msg.RecipientPawn);
                         }
 
-                        string nameHex = ColorUtility.ToHtmlStringRGB(msg.NameColor);
+                        string nameHex = ToHtmlRgbCached(msg.NameColor);
                         string nameStyle = $"color: #{nameHex};";
                         if (msg.NameBold) nameStyle += " font-weight: bold;";
                         string contentHtml = msg.Content
@@ -2331,13 +2554,13 @@ string displayNameStr = (settings.showDirectionalArrowInHistory && !string.IsNul
                         {
                             Color vanillaColor = Color.white;
                             if (msg.SpeakerPawn != null) vanillaColor = PawnNameColorUtility.PawnNameColorOf(msg.SpeakerPawn);
-                            string bracketHex = ColorUtility.ToHtmlStringRGB(vanillaColor);
+                            string bracketHex = ToHtmlRgbCached(vanillaColor);
 
                             // Use the EXACT same custom color the history window uses (GetPawnCustomColor),
                             // not the vanilla pawn-name color — otherwise the recipient shows white in HTML.
                             bool isRecipientBold;
                             Color recipientColor = GetPawnCustomColor(msg.RecipientPawn, msg.RecipientName, out isRecipientBold);
-                            string recipientHex = ColorUtility.ToHtmlStringRGB(recipientColor);
+                            string recipientHex = ToHtmlRgbCached(recipientColor);
                             string recipientStyle = $"color: #{recipientHex};";
                             if (isRecipientBold) recipientStyle += " font-weight: bold;";
 
@@ -2598,6 +2821,26 @@ string displayNameStr = (settings.showDirectionalArrowInHistory && !string.IsNul
         private static FieldInfo _directionWidthField;
         private static FieldInfo _rightBracketWidthField;
 
+        // ===== v1.2.08 P1: per-row memo states (keyed weakly by the cache-line object) =====
+        // MatchMemo: SessionHistory lookup is a 4-pass full scan per row per frame; the match only
+        // changes when the row's RawDialogue/Dialogue text instance changes, so cache by reference.
+        private class MatchMemo
+        {
+            public string RawDialogueRef; public string DialogueRef; public Pawn SpeakerRef;
+            public LogItem Item; public bool NoMatch;
+        }
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<object, MatchMemo> _matchCwt =
+            new System.Runtime.CompilerServices.ConditionalWeakTable<object, MatchMemo>();
+        // ColorizeMemo: remembers what we last wrote into the row's Dialogue field, so a stable row
+        // short-circuits BEFORE any tag-stripping/sanitizing (which allocate full copies of the text).
+        private class ColorizeMemo
+        {
+            public string DialogueRef;      // raw instance we read last time
+            public string WrittenRef;       // colorized instance we wrote (or the raw itself)
+        }
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<object, ColorizeMemo> _colorizeCwt =
+            new System.Runtime.CompilerServices.ConditionalWeakTable<object, ColorizeMemo>();
+
         private static readonly Color AnnounceBgColor = new Color(0.8f, 0.5f, 0.0f, 0.18f);
         private static readonly Color AnnounceNameColor = new Color(1.0f, 0.78f, 0.2f);
         private static readonly Color AnnounceTextColor = new Color(1.0f, 0.92f, 0.65f);
@@ -2695,7 +2938,19 @@ string displayNameStr = (settings.showDirectionalArrowInHistory && !string.IsNul
             return null;
         }
 
+        private static float _overlayFontSizeCache = -1f;
+        private static int _overlayFontSizeFrame = -1;
         private static float GetOverlayFontSize()
+        {
+            // v1.2.08: per-frame cache (was: full reflection chain every call — object[] + boxing per frame).
+            int frame = Time.frameCount;
+            if (_overlayFontSizeFrame == frame) return _overlayFontSizeCache;
+            _overlayFontSizeFrame = frame;
+            _overlayFontSizeCache = GetOverlayFontSizeImpl();
+            return _overlayFontSizeCache;
+        }
+
+        private static float GetOverlayFontSizeImpl()
         {
             try
             {
@@ -2730,7 +2985,19 @@ string displayNameStr = (settings.showDirectionalArrowInHistory && !string.IsNul
             return 13f;
         }
 
+        private static bool _showGroupColorsCache = true;
+        private static int _showGroupColorsFrame = -1;
         private static bool GetOverlayShowGroupColors()
+        {
+            // v1.2.08: per-frame cache (same pattern as GetOverlayFontSize).
+            int frame = Time.frameCount;
+            if (_showGroupColorsFrame == frame) return _showGroupColorsCache;
+            _showGroupColorsFrame = frame;
+            _showGroupColorsCache = GetOverlayShowGroupColorsImpl();
+            return _showGroupColorsCache;
+        }
+
+        private static bool GetOverlayShowGroupColorsImpl()
         {
             try
             {
@@ -2852,7 +3119,8 @@ string displayNameStr = (settings.showDirectionalArrowInHistory && !string.IsNul
                             }
 
                             // Strip existing rich text tags to prevent nested tag corruption!
-                            string cleanRawName = RichTagRegex.Replace(rawName, "").Trim();
+                            // v1.2.08: reference-keyed CWT memo — no regex/allocation on stable rows.
+                            string cleanRawName = DynamicColorMod.StripTagsTrimmedCached(rawName);
                             if (string.IsNullOrEmpty(cleanRawName)) cleanRawName = rawName;
 
                             // Use PawnInstance first (always clean, never touched by us), not the cache name.
@@ -2870,69 +3138,99 @@ string displayNameStr = (settings.showDirectionalArrowInHistory && !string.IsNul
                             // PawnInstance resolution gaps).
                             // TERTIARY: Dialogue-based match (strip rich tags + bidirectional prefix
                             // tolerance ≥20 chars) for any residual formatting difference.
+                            //
+                            // v1.2.08 P1: the 4-pass scan runs only when the row's text references change.
+                            // A matched item is remembered positively; a full miss is remembered as
+                            // NoMatch (the row stays arrowless until its text changes — identical outcome
+                            // to rescanning, since SessionHistory only APPENDS and the scan is
+                            // last-first deterministic for the same input).
                             LogItem matchedItem = null;
                             string rawDialogueForMatch = null;
                             if (_rawDialogueField == null) _rawDialogueField = AccessTools.Field(t, "RawDialogue") ?? AccessTools.Field(t, "rawDialogue");
                             if (_rawDialogueField != null)
                                 rawDialogueForMatch = _rawDialogueField.GetValue(msg) as string;
 
-                            if (!string.IsNullOrEmpty(rawDialogueForMatch))
+                            MatchMemo mm;
+                            if (!_matchCwt.TryGetValue(msg, out mm))
                             {
-                                // pass 0: Raw exact + speaker | pass 1: Raw exact | pass 2: containment
-                                // (RawDialogue ↔ OriginalContent, both ≥20 chars) + speaker | pass 3:
-                                // containment. Containment covers continuation turns that wrap/extend the
-                                // recorded text (leading '。', trailing '？', tag placement variants).
-                                for (int pass = 0; pass < 4 && matchedItem == null; pass++)
+                                mm = new MatchMemo();
+                                _matchCwt.Add(msg, mm);
+                            }
+                            bool matchKeyStable = ReferenceEquals(mm.RawDialogueRef, rawDialogueForMatch)
+                                && ReferenceEquals(mm.DialogueRef, dialogue)
+                                && mm.SpeakerRef == speaker;
+                            if (matchKeyStable)
+                            {
+                                DynamicColorMod.PerfCounter_Match(true);
+                                matchedItem = mm.NoMatch ? null : mm.Item;
+                                // fall through: skip both scan passes
+                            }
+                            else
+                            {
+                                DynamicColorMod.PerfCounter_Match(false);
+                                if (!string.IsNullOrEmpty(rawDialogueForMatch))
                                 {
-                                    bool requireSpeaker = pass == 0 || pass == 2;
+                                    // pass 0: Raw exact + speaker | pass 1: Raw exact | pass 2: containment
+                                    // (RawDialogue ↔ OriginalContent, both ≥20 chars) + speaker | pass 3:
+                                    // containment. Containment covers continuation turns that wrap/extend the
+                                    // recorded text (leading '。', trailing '？', tag placement variants).
+                                    for (int pass = 0; pass < 4 && matchedItem == null; pass++)
+                                    {
+                                        bool requireSpeaker = pass == 0 || pass == 2;
+                                        for (int h = DynamicColorMod.SessionHistory.Count - 1; h >= 0; h--)
+                                        {
+                                            var hist = DynamicColorMod.SessionHistory[h];
+                                            if (hist == null) continue;
+                                            string orig = hist.OriginalContent;
+                                            if (string.IsNullOrEmpty(orig)) continue;
+                                            if (requireSpeaker && hist.SpeakerPawn != speaker) continue;
+
+                                            bool match;
+                                            if (pass < 2)
+                                            {
+                                                match = orig == rawDialogueForMatch;
+                                            }
+                                            else
+                                            {
+                                                match = orig.Length >= 20 && rawDialogueForMatch.Length >= 20 &&
+                                                    (rawDialogueForMatch.Contains(orig) || orig.Contains(rawDialogueForMatch));
+                                            }
+                                            if (match)
+                                            {
+                                                matchedItem = hist;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                if (matchedItem == null)
+                                {
+                                    // NOTE: our own colorization may already be applied on earlier frames, so
+                                    // strip rich tags before comparing against the raw OriginalContent. RimTalk
+                                    // can also TRUNCATE the newest cached line (FitDialogueToHeight adds a
+                                    // trailing "…"), hence the bidirectional prefix tolerance (≥20 chars).
+                                    string cleanDialogueForMatch = string.IsNullOrEmpty(dialogue) ? "" : DynamicColorMod.StripTagsTrimmedCached(dialogue);
+                                    string cleanedDialogueNoEllipsis = cleanDialogueForMatch.TrimEnd('…', '.');
                                     for (int h = DynamicColorMod.SessionHistory.Count - 1; h >= 0; h--)
                                     {
                                         var hist = DynamicColorMod.SessionHistory[h];
-                                        if (hist == null) continue;
-                                        string orig = hist.OriginalContent;
-                                        if (string.IsNullOrEmpty(orig)) continue;
-                                        if (requireSpeaker && hist.SpeakerPawn != speaker) continue;
-
-                                        bool match;
-                                        if (pass < 2)
-                                        {
-                                            match = orig == rawDialogueForMatch;
-                                        }
-                                        else
-                                        {
-                                            match = orig.Length >= 20 && rawDialogueForMatch.Length >= 20 &&
-                                                (rawDialogueForMatch.Contains(orig) || orig.Contains(rawDialogueForMatch));
-                                        }
-                                        if (match)
+                                        if (hist == null || hist.SpeakerPawn != speaker) continue;
+                                        bool exact = hist.OriginalContent == cleanDialogueForMatch;
+                                        bool prefixTolerant = cleanDialogueForMatch.Length >= 20 &&
+                                            (hist.OriginalContent.StartsWith(cleanedDialogueNoEllipsis) ||
+                                             cleanedDialogueNoEllipsis.StartsWith(hist.OriginalContent));
+                                        if (exact || prefixTolerant)
                                         {
                                             matchedItem = hist;
                                             break;
                                         }
                                     }
                                 }
-                            }
-                            if (matchedItem == null)
-                            {
-                                // NOTE: our own colorization may already be applied on earlier frames, so
-                                // strip rich tags before comparing against the raw OriginalContent. RimTalk
-                                // can also TRUNCATE the newest cached line (FitDialogueToHeight adds a
-                                // trailing "…"), hence the bidirectional prefix tolerance (≥20 chars).
-                                string cleanDialogueForMatch = string.IsNullOrEmpty(dialogue) ? "" : RichTagRegex.Replace(dialogue, "").Trim();
-                                string cleanedDialogueNoEllipsis = cleanDialogueForMatch.TrimEnd('…', '.');
-                                for (int h = DynamicColorMod.SessionHistory.Count - 1; h >= 0; h--)
-                                {
-                                    var hist = DynamicColorMod.SessionHistory[h];
-                                    if (hist == null || hist.SpeakerPawn != speaker) continue;
-                                    bool exact = hist.OriginalContent == cleanDialogueForMatch;
-                                    bool prefixTolerant = cleanDialogueForMatch.Length >= 20 &&
-                                        (hist.OriginalContent.StartsWith(cleanedDialogueNoEllipsis) ||
-                                         cleanedDialogueNoEllipsis.StartsWith(hist.OriginalContent));
-                                    if (exact || prefixTolerant)
-                                    {
-                                        matchedItem = hist;
-                                        break;
-                                    }
-                                }
+                                mm.RawDialogueRef = rawDialogueForMatch;
+                                mm.DialogueRef = dialogue;
+                                mm.SpeakerRef = speaker;
+                                mm.Item = matchedItem;
+                                mm.NoMatch = matchedItem == null;
                             }
 
                             Pawn recipientPawn = null;
@@ -2946,7 +3244,7 @@ string displayNameStr = (settings.showDirectionalArrowInHistory && !string.IsNul
                             // row's speaker" guess was the root cause of wrong directions whenever several
                             // pawns talked at once).
                             string cleanRecipientMatched = matchedItem == null ? "" :
-                                string.IsNullOrEmpty(matchedItem.RecipientName) ? "" : RichTagRegex.Replace(matchedItem.RecipientName, "").Trim();
+                                string.IsNullOrEmpty(matchedItem.RecipientName) ? "" : DynamicColorMod.StripTagsTrimmedCached(matchedItem.RecipientName);
                             if (matchedItem != null &&
                                 !string.IsNullOrEmpty(cleanRecipientMatched) &&
                                 cleanRecipientMatched != cleanRawName)
@@ -2960,7 +3258,7 @@ string displayNameStr = (settings.showDirectionalArrowInHistory && !string.IsNul
                             // were caused by RimTalk v1.4.4 dropping TargetLabel/DirectionWidth from its cache.
 
                             // Clean recipient name as well
-                            string cleanRecipientName = string.IsNullOrEmpty(recipientName) ? "" : RichTagRegex.Replace(recipientName, "").Trim();
+                            string cleanRecipientName = string.IsNullOrEmpty(recipientName) ? "" : DynamicColorMod.StripTagsTrimmedCached(recipientName);
 
                             // ABSOLUTE GUARDRAIL: prevent any self-pointing arrows [A -> A] from ever being drawn!
                             // Player names ("超凡智能") have no Pawn, so only compare name-vs-name when the
@@ -2997,7 +3295,7 @@ string displayNameStr = (settings.showDirectionalArrowInHistory && !string.IsNul
                                     Badge = (DynamicColorMod.settings.enableRelationEffects && speaker != null && recipientPawn != null)
                                         ? DynamicColorMod.GetRelationshipPrefix(speaker, recipientPawn)
                                         : "",
-                                    SpeakerHex = ColorUtility.ToHtmlStringRGB(speakCol)
+                                    SpeakerHex = DynamicColorMod.ToHtmlRgbCached(speakCol)
                                 };
                             }
 
@@ -3013,20 +3311,41 @@ string displayNameStr = (settings.showDirectionalArrowInHistory && !string.IsNul
                             // feedback). The old "skip if tagged" guard left those rows half-colored
                             // (symptom: only （） tinted, 「」/kaomoji plain). Strip any existing tags first,
                             // then apply our full canonical coloring — idempotent, memo-cached for perf.
+                            //
+                            // v1.2.08 P1: SHORT-CIRCUIT BEFORE ANY ALLOCATION. We remember (per row object)
+                            // the raw instance we read and the colorized instance we wrote. Same raw instance
+                            // next frame → the field already holds exactly what we would recompute → skip
+                            // the strip+sanitize+colorize pipeline entirely (zero copies of the full text).
                             string colorizedDialogue = dialogue;
                             if (DynamicColorMod.settings.enableChatColoring && !string.IsNullOrEmpty(dialogue))
                             {
-                                // v1.2.06: after stripping whole tags, ALSO remove broken remnants
-                                // (dangling "<color=#0555FF", orphan "0555FFF>") so half-tags can't
-                                // leak as visible hex text through any downstream path.
-                                string plainDialogue = dialogue.IndexOf('<') >= 0
-                                    ? DynamicColorMod.SanitizeBrokenTags(RichTagRegex.Replace(dialogue, ""))
-                                    : DynamicColorMod.SanitizeBrokenTags(dialogue);
-                                colorizedDialogue = DynamicColorMod.ColorizeStringCached(plainDialogue);
-                            }
-                            if (colorizedDialogue != dialogue)
-                            {
-                                _dialogueField.SetValue(msg, colorizedDialogue);
+                                ColorizeMemo cm;
+                                if (!_colorizeCwt.TryGetValue(msg, out cm))
+                                {
+                                    cm = new ColorizeMemo();
+                                    _colorizeCwt.Add(msg, cm);
+                                }
+                                if (ReferenceEquals(cm.DialogueRef, dialogue) && cm.WrittenRef != null
+                                    && ReferenceEquals(_dialogueField.GetValue(msg), cm.WrittenRef))
+                                {
+                                    colorizedDialogue = cm.WrittenRef; // stable row: nothing to do
+                                }
+                                else
+                                {
+                                    // v1.2.06: after stripping whole tags, ALSO remove broken remnants
+                                    // (dangling "<color=#0555FF", orphan "0555FFF>") so half-tags can't
+                                    // leak as visible hex text through any downstream path.
+                                    string plainDialogue = dialogue.IndexOf('<') >= 0
+                                        ? DynamicColorMod.SanitizeBrokenTags(DynamicColorMod.StripTagsCached(dialogue))
+                                        : DynamicColorMod.SanitizeBrokenTags(dialogue);
+                                    colorizedDialogue = DynamicColorMod.ColorizeStringCached(plainDialogue);
+                                    if (colorizedDialogue != dialogue)
+                                    {
+                                        _dialogueField.SetValue(msg, colorizedDialogue);
+                                    }
+                                    cm.DialogueRef = dialogue;
+                                    cm.WrittenRef = colorizedDialogue;
+                                }
                             }
 
                             float nameWidth = 40f;
@@ -3034,7 +3353,7 @@ string displayNameStr = (settings.showDirectionalArrowInHistory && !string.IsNul
                             {
                                 bool isSpeakerBold;
                                 Color nameColor = DynamicColorMod.GetPawnCustomColor(speaker, cleanRawName, out isSpeakerBold);
-                                string nameHex = ColorUtility.ToHtmlStringRGB(nameColor);
+                                string nameHex = DynamicColorMod.ToHtmlRgbCached(nameColor);
 
                                 if (DynamicColorMod.settings.showDirectionalArrow && !string.IsNullOrEmpty(cleanRecipientName))
                                 {
@@ -3046,11 +3365,11 @@ string displayNameStr = (settings.showDirectionalArrowInHistory && !string.IsNul
 
                                     Color vanillaColor = Color.white;
                                     if (speaker != null) vanillaColor = PawnNameColorUtility.PawnNameColorOf(speaker);
-                                    string bracketHex = ColorUtility.ToHtmlStringRGB(vanillaColor);
+                                    string bracketHex = DynamicColorMod.ToHtmlRgbCached(vanillaColor);
 
                                     bool isRecipientBold;
                                     Color recipientColor = DynamicColorMod.GetPawnCustomColor(recipientPawn, cleanRecipientName, out isRecipientBold);
-                                    string recipientHex = ColorUtility.ToHtmlStringRGB(recipientColor);
+                                    string recipientHex = DynamicColorMod.ToHtmlRgbCached(recipientColor);
 
 // NEW-STYLE (RimTalk with SpeakerLabel/TargetLabel): since v1.4.4 RimTalk's DrawParticipants
                                     // only draws "[A]" — the arrow/target rendering is entirely OURS (via the
@@ -3076,12 +3395,12 @@ string displayNameStr = (settings.showDirectionalArrowInHistory && !string.IsNul
                                         float badgeW = string.IsNullOrEmpty(badge) ? 0f : DynamicColorMod.MeasureTextWidth(badge, false);
                                         float speakerW = DynamicColorMod.MeasureTextWidth(cleanRawName, isSpeakerBold) + DynamicColorMod.SegmentSafetyPad;
                                         float targetW = DynamicColorMod.MeasureTextWidth(cleanRecipientName, isRecipientBold) + DynamicColorMod.SegmentSafetyPad;
-                                        float arrowW = Text.CalcSize(" -> ").x + DynamicColorMod.SegmentSafetyPad;
+                                        float arrowW = DynamicColorMod.WArrowSpaced + DynamicColorMod.SegmentSafetyPad;
                                         float leftBW = _leftBracketWidthField != null ? (float)_leftBracketWidthField.GetValue(msg) : 0f;
-                                        if (leftBW <= 0f) leftBW = Text.CalcSize("[").x;
+                                        if (leftBW <= 0f) leftBW = DynamicColorMod.WLeftBracket;
                                         leftBW += DynamicColorMod.SegmentSafetyPad;
                                         float rightBW = _rightBracketWidthField != null ? (float)_rightBracketWidthField.GetValue(msg) : 0f;
-                                        if (rightBW <= 0f) rightBW = Text.CalcSize("]").x;
+                                        if (rightBW <= 0f) rightBW = DynamicColorMod.WRightBracket;
                                         rightBW += DynamicColorMod.SegmentSafetyPad;
 
                                         if (DynamicColorMod.settings.showDirectionalArrowVertical)
@@ -3165,10 +3484,10 @@ else
                                         if (_nameWidthField != null)
                                         {
                                             float mLB = _leftBracketWidthField != null ? (float)_leftBracketWidthField.GetValue(msg) : 0f;
-                                            if (mLB <= 0f) mLB = Text.CalcSize("[").x;
+                                            if (mLB <= 0f) mLB = DynamicColorMod.WLeftBracket;
                                             mLB += DynamicColorMod.SegmentSafetyPad;
                                             float mRB = _rightBracketWidthField != null ? (float)_rightBracketWidthField.GetValue(msg) : 0f;
-                                            if (mRB <= 0f) mRB = Text.CalcSize("]").x;
+                                            if (mRB <= 0f) mRB = DynamicColorMod.WRightBracket;
                                             mRB += DynamicColorMod.SegmentSafetyPad;
                                             float mNameW = DynamicColorMod.MeasureTextWidth(cleanRawName, isSpeakerBold) + DynamicColorMod.SegmentSafetyPad;
                                             SetFloatFieldIfChanged(_nameWidthField, msg, Mathf.Max((float)_nameWidthField.GetValue(msg), mLB + mNameW + mRB));
@@ -3209,12 +3528,12 @@ else
                                     float offBadgeW = string.IsNullOrEmpty(offBadge) ? 0f : DynamicColorMod.MeasureTextWidth(offBadge, false);
                                     float offSpeakerW = DynamicColorMod.MeasureTextWidth(cleanRawName, offSpeakerBold) + DynamicColorMod.SegmentSafetyPad;
                                     float offTargetW = DynamicColorMod.MeasureTextWidth(cleanRecipientName, offTargetBold) + DynamicColorMod.SegmentSafetyPad;
-                                    float offArrowW = Text.CalcSize(" -> ").x + DynamicColorMod.SegmentSafetyPad;
+                                    float offArrowW = DynamicColorMod.WArrowSpaced + DynamicColorMod.SegmentSafetyPad;
                                     float offLB = _leftBracketWidthField != null ? (float)_leftBracketWidthField.GetValue(msg) : 0f;
-                                    if (offLB <= 0f) offLB = Text.CalcSize("[").x;
+                                    if (offLB <= 0f) offLB = DynamicColorMod.WLeftBracket;
                                     offLB += DynamicColorMod.SegmentSafetyPad;
                                     float offRB = _rightBracketWidthField != null ? (float)_rightBracketWidthField.GetValue(msg) : 0f;
-                                    if (offRB <= 0f) offRB = Text.CalcSize("]").x;
+                                    if (offRB <= 0f) offRB = DynamicColorMod.WRightBracket;
                                     offRB += DynamicColorMod.SegmentSafetyPad;
 
                                     bool dirRow = DynamicColorMod.settings.showDirectionalArrow && !string.IsNullOrEmpty(cleanRecipientName);
@@ -3311,12 +3630,12 @@ else
                                 if (DynamicColorMod.settings.isGlobalEnabled && DynamicColorMod.settings.hangIndentOverlay && !twoLineName)
                                 {
                                     DynamicColorMod.SplitRichTextFirstLine(textToMeasure, newDialogueWidth, out string fl, out string rest);
-                                    float restH = string.IsNullOrEmpty(rest) ? 0f : Text.CurFontStyle.CalcHeight(new GUIContent(rest), rowWidth);
+                                    float restH = string.IsNullOrEmpty(rest) ? 0f : DynamicColorMod.CalcHeightShared(rest, rowWidth);
                                     syncedLineHeight = singleNameH + restH + 2f;
                                 }
                                 else
                                 {
-                                    float dialogueHeightNow = Text.CurFontStyle.CalcHeight(new GUIContent(textToMeasure), newDialogueWidth);
+                                    float dialogueHeightNow = DynamicColorMod.CalcHeightShared(textToMeasure, newDialogueWidth);
                                     syncedLineHeight = Mathf.Max(dialogueHeightNow, nameColumnHeight) + 2f;
                                 }
 
@@ -3606,9 +3925,9 @@ else
                     Pawn monoPawn = _pawnInstField?.GetValue(message) as Pawn;
                     Color monoColor = monoPawn != null ? PawnNameColorUtility.PawnNameColorOf(monoPawn) : Color.white;
 
-                    string monoPlain = RichTagStripRegex.Replace(monoLabel, "").Trim();
-                    float mLB = Text.CalcSize("[").x;
-                    float mRB = Text.CalcSize("]").x;
+                    string monoPlain = DynamicColorMod.StripTagsTrimmedCached(monoLabel);
+                    float mLB = DynamicColorMod.WLeftBracket;
+                    float mRB = DynamicColorMod.WRightBracket;
                     float mW = Text.CalcSize(monoPlain).x + 1f;
 
                     GameFont mPrevFont = Text.Font;
@@ -3638,7 +3957,7 @@ else
 
                 Color speakerColor = Color.white;
                 if (speakerPawn != null) speakerColor = PawnNameColorUtility.PawnNameColorOf(speakerPawn);
-                string speakerHex = ColorUtility.ToHtmlStringRGB(speakerColor);
+                string speakerHex = DynamicColorMod.ToHtmlRgbCached(speakerColor);
 
                 bool vertical = DynamicColorMod.settings.showDirectionalArrow && DynamicColorMod.settings.showDirectionalArrowVertical;
 
@@ -3652,7 +3971,7 @@ else
                 // NOTE: speakerLabel as written by the DrawMessageLog prefix is "{badge}{name}" wrapped
                 // in one <color> tag, so its stripped text ALREADY contains the badge characters — never
                 // add badgeW again on top (double-count inflated NameWidth and squeezed the dialogue).
-                string plainSpeakerFull = RichTagStripRegex.Replace(speakerLabel ?? "", "").Trim();
+                string plainSpeakerFull = DynamicColorMod.StripTagsTrimmedCached(speakerLabel ?? "");
                 if (string.IsNullOrEmpty(plainSpeakerFull)) plainSpeakerFull = speakerPawn?.LabelShort ?? "";
                 bool speakerBoldRender = !string.IsNullOrEmpty(speakerLabel)
                                          && speakerLabel.IndexOf("<b>", StringComparison.OrdinalIgnoreCase) >= 0;
@@ -3665,13 +3984,13 @@ else
                     speakerW = DynamicColorMod.MeasureTextWidth(plainSpeakerFull, speakerBoldRender) + badgeW; // defensive: badge separate
                 // Shared safety pad: CalcSize vs rendered glyphs can differ by sub-pixel rounding.
                 speakerW += DynamicColorMod.SegmentSafetyPad;
-                float leftBW = Text.CalcSize("[").x;
-                float rightBW = Text.CalcSize("]").x;
+                float leftBW = DynamicColorMod.WLeftBracket;
+                float rightBW = DynamicColorMod.WRightBracket;
                 bool targetBoldMeasured;
                 DynamicColorMod.GetPawnCustomColor(targetPawn, targetLabel, out targetBoldMeasured);
                 float targetW = DynamicColorMod.MeasureTextWidth(targetLabel, targetBoldMeasured) + DynamicColorMod.SegmentSafetyPad;
-                float dirW = Text.CalcSize(" -> ").x + DynamicColorMod.SegmentSafetyPad;
-                float arrowW2 = Text.CalcSize("->").x;
+                float dirW = DynamicColorMod.WArrowSpaced + DynamicColorMod.SegmentSafetyPad;
+                float arrowW2 = DynamicColorMod.WArrowPlain;
                 if (vertical)
                 {
                     // line1: "[A]" -> speaker identity brackets; line2: "A -> [B]" -> arrow white,
@@ -3679,11 +3998,11 @@ else
                     string line1 = $"<color=#{speakerHex}>[</color>{speakerLabel}<color=#{speakerHex}>]</color>";
 
                     Color targetColor = targetPawn != null ? PawnNameColorUtility.PawnNameColorOf(targetPawn) : Color.white;
-                    string targetHex = ColorUtility.ToHtmlStringRGB(targetColor);
+                    string targetHex = DynamicColorMod.ToHtmlRgbCached(targetColor);
                     // Target NAME text uses our custom color scheme (same as history window), not white.
                     bool vBoldOut;
                     Color vTargetCustom = DynamicColorMod.GetPawnCustomColor(targetPawn, targetLabel, out vBoldOut);
-                    string vTargetName = $"<color=#{ColorUtility.ToHtmlStringRGB(vTargetCustom)}>{targetLabel}</color>";
+                    string vTargetName = $"<color=#{DynamicColorMod.ToHtmlRgbCached(vTargetCustom)}>{targetLabel}</color>";
                     if (vBoldOut) vTargetName = $"<b>{vTargetName}</b>";
                     string line2 = $"<color=#FFFFFF>-></color> <color=#{targetHex}>[</color>{vTargetName}<color=#{targetHex}>]</color>";
                     float line1W = leftBW + speakerW + rightBW;
@@ -3735,7 +4054,7 @@ else
 
                 bool targetBoldOut;
                 Color targetCustomColor = DynamicColorMod.GetPawnCustomColor(targetPawn, targetLabel, out targetBoldOut);
-                string targetColoredLabel = $"<color=#{ColorUtility.ToHtmlStringRGB(targetCustomColor)}>{targetLabel}</color>";
+                string targetColoredLabel = $"<color=#{DynamicColorMod.ToHtmlRgbCached(targetCustomColor)}>{targetLabel}</color>";
                 if (targetBoldOut) targetColoredLabel = $"<b>{targetColoredLabel}</b>";
                 GUI.color = Color.white;
                 DrawName(new Rect(x, rowRect.y, targetW + 2f, rowRect.height), targetColoredLabel, targetPawn);
@@ -3843,6 +4162,17 @@ else
         }
     }
 
+    // ===== v1.2.08: PERF MONITOR TICK (default OFF, opt-in from settings) =====
+    // UIRootOnGUI runs once per GUI frame — the cheapest place to sample GC allocation stats.
+    [HarmonyPatch(typeof(UIRoot), "UIRootOnGUI")]
+    public static class Patch_UIRoot_PerfTick
+    {
+        public static void Postfix()
+        {
+            DynamicColorMod.PerfMonitor_Tick();
+        }
+    }
+
     // ===== v1.2.06: BUBBLE PRE-WRAP SANITIZER ("0555FFF" leak fix) =====
     // RimTalk v1.4.4's SpeechBubble.ComputeDimensions(Single) wraps the RAW Text field char-by-char
     // via PreWrapText, which is TAG-BLIND: it happily inserts '\n' INSIDE "<color=#0555FFFA>",
@@ -3870,7 +4200,7 @@ else
                 if (string.IsNullOrEmpty(raw)) return;
                 if (raw.IndexOf('<') < 0) return; // fast path: plain text, nothing to strip
 
-                string cleaned = DynamicColorMod.RichTagRegex.Replace(raw, "");
+                string cleaned = DynamicColorMod.StripTagsCached(raw);
                 cleaned = DynamicColorMod.SanitizeBrokenTags(cleaned);
                 if (cleaned != raw)
                     _textField.SetValue(__instance, cleaned);
@@ -3934,8 +4264,8 @@ else
                 if (string.IsNullOrEmpty(rawDialogue)) return;
 
                 // ===== DIRECTIONAL TARGET RESOLUTION (priority order) =====
-                string cleanSpeaker = DynamicColorMod.RichTagRegex.Replace(pawnName, "").Trim();
-                string cleanTarget = string.IsNullOrEmpty(targetName) ? "" : DynamicColorMod.RichTagRegex.Replace(targetName, "").Trim();
+                string cleanSpeaker = DynamicColorMod.StripTagsTrimmedCached(pawnName);
+                string cleanTarget = string.IsNullOrEmpty(targetName) ? "" : DynamicColorMod.StripTagsTrimmedCached(targetName);
 
                 bool hasKnownTarget = false;
                 Pawn recipientPawn = null;

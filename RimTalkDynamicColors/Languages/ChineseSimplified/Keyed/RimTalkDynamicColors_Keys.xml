@@ -2,6 +2,8 @@
 <LanguageData>
 	<RTDC_ModName>RimTalk DynamicColors 边缘世谭-言出多彩</RTDC_ModName>
 	<RTDC_SettingsTitle>RimTalk DynamicColors 边缘世谭-言出多彩</RTDC_SettingsTitle>
+	<RTDC_DebugGcMonitor>性能监控日志（调试）</RTDC_DebugGcMonitor>
+	<RTDC_DebugGcMonitorDesc>开启后每 5 秒在日志中输出一行性能统计（每帧内存分配、GC 次数、缓存命中率），用于排查性能问题。日常游玩请保持关闭。v1.2.08 新增。</RTDC_DebugGcMonitorDesc>
 	<RTDC_EnableNativeBubbleSupport>原生气泡支持</RTDC_EnableNativeBubbleSupport>
 	<RTDC_HangIndentHistory>记录窗悬挂缩进</RTDC_HangIndentHistory>
 	<RTDC_HangIndentHistoryDesc>开启后，记录窗中每句话的首行从名字右侧开始，换行时回卷到名字左端对齐，阅读更整洁。默认开启。</RTDC_HangIndentHistoryDesc>

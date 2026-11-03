@@ -2,6 +2,8 @@
 <LanguageData>
 	<RTDC_ModName>RimTalk DynamicColors</RTDC_ModName>
 	<RTDC_SettingsTitle>RimTalk DynamicColors</RTDC_SettingsTitle>
+	<RTDC_DebugGcMonitor>Лог мониторинга производительности (отладка)</RTDC_DebugGcMonitor>
+	<RTDC_DebugGcMonitorDesc>При включении каждые 5 секунд записывает строку статистики производительности (выделение памяти на кадр, количество GC, доля попаданий в кэш). Для диагностики; в обычной игре держите выключенным. Добавлено в v1.2.08.</RTDC_DebugGcMonitorDesc>
 	<RTDC_EnableNativeBubbleSupport>Поддержка встроенных облачков</RTDC_EnableNativeBubbleSupport>
 	<RTDC_HangIndentHistory>Висячий отступ журнала</RTDC_HangIndentHistory>
 	<RTDC_HangIndentHistoryDesc>Если включено, первая строка каждого сообщения начинается после имени, а перенесённые строки выравниваются по левому краю имени для удобства чтения. Включено по умолчанию.</RTDC_HangIndentHistoryDesc>
