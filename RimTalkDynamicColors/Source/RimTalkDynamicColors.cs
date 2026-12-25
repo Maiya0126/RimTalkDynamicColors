@@ -311,9 +311,25 @@ public bool showDirectionalArrow = true;
         public static Pawn CurrentProcessingPawn = null;
         public static Pawn CurrentRecipientPawn = null;
         public static Harmony harmony;
-        public static string VersionString = "1.2.09";
+        public static string VersionString = "1.2.10";
 
         // ===== 版本事件记录 (仅源码记录，不参与编译/部署/git) =====
+        // 2026-12-25: v1.2.10 开发（玩家反馈：黑白药丸特效记录窗有效、悬浮窗没有）
+        //   1) 修悬浮窗着色丢失说话人上下文的回归：RimTalk v1.2.14 拆掉
+        //      BuildFinalRichText 钩子后，悬浮窗改由本模组自调 ColorizeStringCached，
+        //      但该调用点没设 CurrentProcessingPawn（主循环里明明有 speaker 变量），
+        //      hediff 特效判定拿不到 pawn → 彩虹/黑白永远不走。记录窗
+        //      (RecordToSessionHistory)、气泡 (Patch_Bubbles)、参与者横排
+        //      (DrawParticipants) 都显式设过 pawn，只有悬浮窗这条路径漏了
+        //   2) 修 v1.2.08 memo 的连带伤害：_colorizeMemo 只按文本做 key，特效文本
+        //      一旦入缓存 → 同文本不同 pawn 互相串结果、彩虹动画被定格。现在
+        //      ColorizeStringCached 对特效文本旁路 memo（彩虹直接 GenerateRainbowText，
+        //      内部 0.05s 时间缓存；黑白走 ColorizeString 的 hediff 分支，不进 memo）
+        //   3) RowState 新增 LastEffect 分量：特效状态在整行指纹之外。无特效行照旧
+        //      整行短路；拿到/失去黑白状态下一帧重算生效；彩虹行(==1)永远不短路，
+        //      保证动画流动。GetSpeechEffectKind 每行每帧一次 hediff 扫描，开销可忽略
+        //   4) ColorizeMemo 记录 EffectKind，行级短路同样按特效状态失效
+        //
         // 2026-11-03: v1.2.09 开发（P2 性能收尾——稳态帧整行短路）
         //   1) RowState 整行指纹短路: (PawnName/Dialogue 字段引用, speaker, 设置标志打包,
         //      字号, 行宽, 2秒时间桶)全部一致 → 整行跳过(拼串/测宽/测高/匹配/发布全免),
@@ -1090,6 +1106,19 @@ public bool showDirectionalArrow = true;
         public static string ColorizeStringCached(string plainInput)
         {
             if (string.IsNullOrEmpty(plainInput)) return plainInput;
+            // v1.2.10: speech-effect rows must BYPASS the text-keyed memo. The memo is keyed by the
+            // plain input only, so (a) a medicated pawn's text could collide with a normal pawn's
+            // cached plain result, and (b) a rainbow row would freeze on one cached animation frame.
+            // Rainbow is self-cached at 50ms inside GenerateRainbowText; B&W is deterministic and
+            // reroutes through the hediff branch of ColorizeStringInternal. Per-row callers (the
+            // overlay) additionally short-circuit via ColorizeMemo.EffectKind, so this only runs on
+            // effect transitions or rainbow refresh ticks.
+            if (settings != null && settings.isGlobalEnabled && settings.enableChatColoring)
+            {
+                int eff = GetSpeechEffectKind(CurrentProcessingPawn);
+                if (eff == 1) return GenerateRainbowText(plainInput);
+                if (eff == 2) return ColorizeString(plainInput);
+            }
             string cached;
             if (_colorizeMemo.TryGetValue(plainInput, out cached))
             {
@@ -1330,6 +1359,30 @@ public bool showDirectionalArrow = true;
 
             if (!Regex.IsMatch(content, @"[a-zA-Z]")) return true;
             return false;
+        }
+
+        // v1.2.10: which speech-effect should render for this pawn right now.
+        // 0 = none, 1 = rainbow (animated — must never be cache-stabilized), 2 = black & white.
+        // One cheap hediff scan; called per visible overlay row per frame (RowState skip gate)
+        // and by the colorize wrappers. Defs are resolved once via GetNamedSilentFailed (no log spam).
+        private static HediffDef _rainbowHediffDef, _blackWhiteHediffDef;
+        public static int GetSpeechEffectKind(Pawn pawn)
+        {
+            if (pawn == null || pawn.Dead || pawn.health == null || pawn.health.hediffSet == null) return 0;
+            var s = settings;
+            if (s == null || (!s.enableRainbowEffect && !s.enableBlackWhiteEffect)) return 0;
+            var hs = pawn.health.hediffSet;
+            if (s.enableRainbowEffect)
+            {
+                if (_rainbowHediffDef == null) _rainbowHediffDef = DefDatabase<HediffDef>.GetNamedSilentFail(RainbowHediffDefName);
+                if (_rainbowHediffDef != null && hs.HasHediff(_rainbowHediffDef)) return 1;
+            }
+            if (s.enableBlackWhiteEffect)
+            {
+                if (_blackWhiteHediffDef == null) _blackWhiteHediffDef = DefDatabase<HediffDef>.GetNamedSilentFail(BlackWhiteHediffDefName);
+                if (_blackWhiteHediffDef != null && hs.HasHediff(_blackWhiteHediffDef)) return 2;
+            }
+            return 0;
         }
 
         private static string GenerateRainbowText(string input)
@@ -2895,6 +2948,7 @@ public bool showDirectionalArrow = true;
         {
             public string DialogueRef;      // raw instance we read last time
             public string WrittenRef;       // colorized instance we wrote (or the raw itself)
+            public int EffectKind;          // v1.2.10: speech-effect kind (0 none / 1 rainbow / 2 B&W) baked into WrittenRef
         }
         private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<object, ColorizeMemo> _colorizeCwt =
             new System.Runtime.CompilerServices.ConditionalWeakTable<object, ColorizeMemo>();
@@ -2912,6 +2966,7 @@ public bool showDirectionalArrow = true;
             public float FontSize;
             public float RowWidth;
             public int TimeBucket;
+            public int LastEffect;          // v1.2.10: speech-effect kind applied to this row (0/1/2) — effects live OUTSIDE the fingerprint
             public OverlayDirectionInfo CachedDirection;
         }
         private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<object, RowState> _rowStateCwt =
@@ -3229,6 +3284,14 @@ public bool showDirectionalArrow = true;
                             // already sitting in the row's fields from the previous frame — skip it all.
                             int p2Bucket = (int)(Time.unscaledTime / 2f);
                             Pawn speakerProbe = _pawnInstField?.GetValue(msg) as Pawn;
+                            // v1.2.10: speech-effect (rainbow/B&W) state lives OUTSIDE the fingerprint —
+                            // drinking/eating or pill expiry must repaint the row without any text ref
+                            // changing. 0=none, 1=rainbow (animated → never allowed to short-circuit),
+                            // 2=black&white (stable once applied; transitions caught by the LastEffect
+                            // compare). Costs one small hediff scan per row per frame.
+                            int p2Effect = DynamicColorMod.settings.enableChatColoring
+                                ? DynamicColorMod.GetSpeechEffectKind(speakerProbe)
+                                : 0;
                             RowState rs;
                             if (!_rowStateCwt.TryGetValue(msg, out rs))
                             {
@@ -3242,7 +3305,8 @@ public bool showDirectionalArrow = true;
                                 && rs.SettingsFlags == CurrentLayoutFlags()
                                 && rs.FontSize == GetOverlayFontSize()
                                 && rs.RowWidth == inRect.width
-                                && rs.TimeBucket == p2Bucket)
+                                && rs.TimeBucket == p2Bucket
+                                && p2Effect == rs.LastEffect && p2Effect != 1)
                             {
                                 // STABLE ROW: re-publish the cached direction entry (the FrameDirections
                                 // map is cleared per frame) and skip the whole recompute.
@@ -3461,13 +3525,25 @@ public bool showDirectionalArrow = true;
                             string colorizedDialogue = dialogue;
                             if (DynamicColorMod.settings.enableChatColoring && !string.IsNullOrEmpty(dialogue))
                             {
+                                // v1.2.10: give the colorizer the speaker's context. Hediff effects
+                                // (rainbow candy / B&W pill) resolve their pawn via CurrentProcessingPawn.
+                                // RimTalk v1.2.14 removed its BuildFinalRichText hook and this call site
+                                // never re-set the pawn, so overlay rows silently lost ALL speech effects
+                                // while the history/bubble/participants paths (which do set it) kept
+                                // working — exactly the "history has the effect, overlay doesn't" report.
+                                Pawn prevProcessingPawn = DynamicColorMod.CurrentProcessingPawn;
+                                if (speaker != null) DynamicColorMod.CurrentProcessingPawn = speaker;
+
                                 ColorizeMemo cm;
                                 if (!_colorizeCwt.TryGetValue(msg, out cm))
                                 {
                                     cm = new ColorizeMemo();
                                     _colorizeCwt.Add(msg, cm);
                                 }
-                                if (ReferenceEquals(cm.DialogueRef, dialogue) && cm.WrittenRef != null
+                                // v1.2.10: skip only when the effect kind is unchanged too (0<->2
+                                // transitions must re-run); kind 1 (rainbow) animates and is NEVER stable.
+                                if (cm.EffectKind == p2Effect && p2Effect != 1
+                                    && ReferenceEquals(cm.DialogueRef, dialogue) && cm.WrittenRef != null
                                     && ReferenceEquals(_dialogueField.GetValue(msg), cm.WrittenRef))
                                 {
                                     colorizedDialogue = cm.WrittenRef; // stable row: nothing to do
@@ -3487,7 +3563,9 @@ public bool showDirectionalArrow = true;
                                     }
                                     cm.DialogueRef = dialogue;
                                     cm.WrittenRef = colorizedDialogue;
+                                    cm.EffectKind = p2Effect;
                                 }
+                                DynamicColorMod.CurrentProcessingPawn = prevProcessingPawn;
                             }
 
                             float nameWidth = 40f;
@@ -3795,6 +3873,9 @@ else
                             rs.FontSize = GetOverlayFontSize();
                             rs.RowWidth = inRect.width;
                             rs.TimeBucket = p2Bucket;
+                            rs.LastEffect = DynamicColorMod.settings.enableChatColoring
+                                ? DynamicColorMod.GetSpeechEffectKind(speaker)   // resolved speaker, not the probe (probe may be null)
+                                : 0;
                             rs.Valid = true;
                         }
 
