@@ -4666,23 +4666,21 @@ else
         public static void Postfix()
         {
             DynamicColorMod.PerfMonitor_Tick();
-            RimTalkStyleHooks.InstallTick();
+            PersonaStyleSync.Tick();
         }
     }
 
-    // ===== v1.2.11: TRAIT SPEAKING-STYLE INJECTION (杀马特 / 葬爱家族) =====
-    // Registers a RimTalk prompt section (official RimTalkPromptAPI.InjectPawnSection, anchored to
-    // the Traits context) that teaches the AI HOW these pawns speak: 火星文 for 杀马特, 葬爱家族
-    // QQ-space prose for 葬爱家族. The provider returns null for every other pawn so the section
-    // vanishes from those prompts. Reflection-only: missing/older RimTalk degrades gracefully.
-    // ContextHookRegistry may be cleared by RimTalk on reload — the tick re-registers when the
-    // registry reports itself empty.
-    public static class RimTalkStyleHooks
+    // ===== v1.2.13: TRAIT SPEAKING-STYLE -> RIMTALK PERSONA BOX (杀马特 / 葬爱家族) =====
+    // The style directive is written into RimTalk's own per-pawn persona storage —
+    // Hediff_Persona.Personality (hediff def "RimTalk_PersonaData"), the exact text the
+    // persona UI's 性格 box shows and edits, persisted with the save and carried verbatim
+    // into the prompt's [P1] persona section. Every 5s: pawn has the trait and no
+    // 清语静心 -> ensure our block is present; trait gone or suppressed (环缘水) -> strip
+    // it. Player-edited persona text is preserved; only lines containing our marker are
+    // managed. The persona hediff is never created by us — RimTalk creates it on read.
+    public static class PersonaStyleSync
     {
-        private static bool _installed;
-        private static float _nextCheck;
-        private const string ModId = "MaiyaRimTalkDynamicColors";
-        private const string SectionName = "RTDC说话风格";
+        private static float _nextScan;
 
         private const string ShamateStyle =
             "说话风格（必须遵守）：这个人的说话方式完全模仿2008年中国互联网的『杀马特』非主流文化。" +
@@ -4696,156 +4694,82 @@ else
             "多用短句、省略号，像伤感QQ签名一样对一切下结论（例：『幸福，硪不配拥有。』）。" +
             "情绪永远是淡淡的忧伤与失望，但仍在默默等待一个不辜负TA的人。每句话都必须体现这种风格。";
 
-        private static MethodInfo _injectMethod;
-        private static PropertyInfo _hasInjectionsProp;
-        private static object _traitsCategory;
-        private static object _afterPosition;
+        private const string PersonaHediffDefName = "RimTalk_PersonaData";
+        private const string StyleMarker = "【RTDC说话风格】";
+        private static HediffDef _personaDef;
+        private static readonly HashSet<string> _syncLogged = new HashSet<string>();
 
-        public static void InstallTick()
+        // Called every frame from the perf-tick postfix; internally throttled to a 5s scan.
+        public static void Tick()
         {
-            if (_installed && _ctxPatched && Time.realtimeSinceStartup < _nextCheck) return;
-            _nextCheck = Time.realtimeSinceStartup + 60f;
+            var s = DynamicColorMod.settings;
+            if (s == null || !s.isGlobalEnabled) return;
+            if (Current.ProgramState != ProgramState.Playing || Current.Game == null) return;
+            if (Time.unscaledTime < _nextScan) return;
+            _nextScan = Time.unscaledTime + 5f;
             try
             {
-                System.Reflection.Assembly rt = null;
-                foreach (var a in AppDomain.CurrentDomain.GetAssemblies()) { if (a.GetName().Name == "RimTalk") { rt = a; break; } }
-                if (rt == null) return;
-                Type api = rt.GetType("RimTalk.API.RimTalkPromptAPI");
-                if (api == null) return;
-
-                if (_injectMethod == null)
+                var pawns = PawnsFinder.AllMapsCaravansAndTravellingTransporters_Alive;
+                if (pawns == null) return;
+                for (int i = 0; i < pawns.Count; i++)
                 {
-                    foreach (var m in api.GetMethods())
-                    {
-                        if (m.Name != "InjectPawnSection") continue;
-                        var ps = m.GetParameters();
-                        if (ps.Length >= 5
-                            && ps[0].ParameterType == typeof(string)
-                            && ps[1].ParameterType == typeof(string)
-                            && ps[4].ParameterType == typeof(Func<Pawn, string>))
-                        {
-                            _injectMethod = m;
-                            _hasInjectionsProp = api.GetProperty("HasAnyInjections", BindingFlags.Public | BindingFlags.Static);
-                            Type pawnCategories = rt.GetType("RimTalk.API.ContextCategories+Pawn");
-                            _traitsCategory = pawnCategories != null ? AccessTools.Field(pawnCategories, "Traits")?.GetValue(null) : null;
-                            _afterPosition = Enum.Parse(ps[3].ParameterType, "After"); // InjectPosition.After
-                            break;
-                        }
-                    }
-                }
-                if (_injectMethod == null || _traitsCategory == null) return;
-
-                if (_installed)
-                {
-                    // Re-register only when RimTalk cleared its registry (settings reload etc.).
-                    // If we can't check, do nothing — duplicates would inject the section twice.
-                    if (_hasInjectionsProp == null || (bool)_hasInjectionsProp.GetValue(null)) return;
-                }
-
-                var provider = new Func<Pawn, string>(ProvideSpeechStyle);
-                _injectMethod.Invoke(null, new object[] { ModId, SectionName, _traitsCategory, _afterPosition, provider, 50 });
-                _installed = true;
-                Verse.Log.Message("[RTDC] 特质说话风格已接入 RimTalk prompt (杀马特/葬爱家族)");
-            }
-            catch (Exception e)
-            {
-                _installed = true; // don't spam; one-shot failure is final for this session
-                DynamicColorMod.ErrorOnce("stylehook", "[RTDC] RimTalk prompt hook install failed: " + e.Message);
-            }
-
-            // ===== v1.2.12: DIRECT prompt patch (independent of the injection API) =====
-            // The user was right: the AI reads the pawn's persona context in the prompt, so the
-            // most reliable route is appending the style directive straight into that context.
-            // Patched target: PromptService.CreatePawnContext(Pawn, InfoLevel) -> string. Its return
-            // value becomes the "[P1] <name> ... " persona section verbatim (BuildContext stores it
-            // in PawnState.Context) regardless of InfoLevel/template variables. The injection-API
-            // route above only fires on {{ profile }}-style paths, so this patch is the primary
-            // guarantee and the API hook stays as a redundant amplifier.
-            if (!_ctxPatched && DynamicColorMod.harmony != null)
-            {
-                try
-                {
-                    foreach (var a in AppDomain.CurrentDomain.GetAssemblies())
-                    {
-                        if (a.GetName().Name != "RimTalk") continue;
-                        Type svc = a.GetType("RimTalk.Service.PromptService");
-                        MethodInfo m = svc != null
-                            ? svc.GetMethod("CreatePawnContext", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)
-                            : null;
-                        if (m == null) break;
-                        DynamicColorMod.harmony.Patch(m,
-                            postfix: new HarmonyMethod(typeof(RimTalkStyleHooks), nameof(PatchPawnContext)));
-                        _ctxPatched = true;
-                        Verse.Log.Message("[RTDC] 说话风格已直接挂接 RimTalk 人格上下文 (CreatePawnContext)");
-                        break;
-                    }
-                }
-                catch (Exception e)
-                {
-                    _ctxPatched = true; // one-shot failure is final for this session
-                    DynamicColorMod.ErrorOnce("ctxpatch", "[RTDC] CreatePawnContext 挂接失败: " + e.Message);
+                    var p = pawns[i];
+                    if (p == null || p.IsPlayer() || !p.RaceProps.Humanlike) continue;
+                    ApplyToPawn(p);
                 }
             }
+            catch { }
         }
 
-        private static bool _ctxPatched;
-        private static readonly HashSet<string> _ctxStyleLogged = new HashSet<string>();
-
-        // Postfix on PromptService.CreatePawnContext: append the style directive to the persona
-        // context text itself. Runs for every pawn context build; text-only append, no allocation
-        // beyond one string concat for styled pawns (null for everyone else).
-        public static void PatchPawnContext(Pawn pawn, ref string __result)
+        private static void ApplyToPawn(Pawn pawn)
         {
-            if (pawn == null || string.IsNullOrEmpty(__result)) return;
-            string style = GetStyleForPawn(pawn);
-            if (style == null) return;
-            __result = __result.TrimEnd() + "\n" + style;
-            if (_ctxStyleLogged.Add(pawn.ThingID))
-            {
-                bool shamate = style == ShamateStyle;
-                Verse.Log.Message("[RTDC 状态] 人格上下文已含说话风格: " + pawn.LabelShortCap + " -> " + (shamate ? "杀马特火星文" : "葬爱家族"));
-            }
-        }
+            bool shamate = DynamicColorMod.HasShamateTrait(pawn);
+            bool zangai = !shamate && DynamicColorMod.HasZangaiTrait(pawn);
+            // 清语静心 (环缘水) suppresses the style for 3 days; trait kept, style resumes after.
+            bool wantStyle = (shamate || zangai) && !DynamicColorMod.TraitEffectsSuppressed(pawn);
 
-        // v1.2.12: pure helper (no diag noise) — resolves which style directive applies to this pawn
-        // right now: trait check + 清语静心 suppression gate. Null = no style / suppressed.
-        public static string GetStyleForPawn(Pawn pawn)
-        {
-            try
-            {
-                var s = DynamicColorMod.settings;
-                if (s == null || !s.isGlobalEnabled) return null;
-                bool shamate = DynamicColorMod.HasShamateTrait(pawn);
-                bool zangai = DynamicColorMod.HasZangaiTrait(pawn);
-                if (!shamate && !zangai) return null;
-                if (DynamicColorMod.TraitEffectsSuppressed(pawn)) return null; // 清语静心: quiet 3 days
-                return shamate ? ShamateStyle : ZangaiStyle;
-            }
-            catch { return null; }
-        }
+            if (_personaDef == null) _personaDef = DefDatabase<HediffDef>.GetNamedSilentFail(PersonaHediffDefName);
+            if (_personaDef == null) return;
 
-        // Called by RimTalk for every pawn during prompt building. Null = "no section for this pawn".
-        public static string ProvideSpeechStyle(Pawn pawn)
-        {
-            try
+            // Non-adding lookup: never create the persona hediff ourselves.
+            var persona = pawn.health?.hediffSet?.GetFirstHediffOfDef(_personaDef, false) as RimTalk.Data.Hediff_Persona;
+            if (persona == null) return;
+            string current = persona.Personality ?? "";
+
+            if (!wantStyle)
             {
-                // v1.2.12 diag: soft one-shot proof that RimTalk actually invokes this provider
-                // (registered hooks are consumed ONLY via {{ profile }}-based paths, not {{ traits }}).
-                if (!_providerCalled)
+                if (current.Contains(StyleMarker))
                 {
-                    _providerCalled = true;
-                    DynamicColorMod.DiagOnce("styleProv", "说话风格provider已被RimTalk调用 (provider invoked: " + (pawn?.LabelShortCap ?? "null") + ")");
+                    persona.Personality = RemoveBlock(current);
+                    DynamicColorMod.DiagOnce("personaOff:" + pawn.ThingID, "已从人格设定移除说话风格: " + pawn.LabelShortCap);
                 }
-                string style = GetStyleForPawn(pawn);
-                if (style == null) return null;
-                bool shamate = DynamicColorMod.HasShamateTrait(pawn);
-                DynamicColorMod.DiagOnce("style:" + pawn.ThingID,
-                    "说话风格已注入prompt: " + pawn.LabelShortCap + " -> " + (shamate ? "杀马特火星文" : "葬爱家族"));
-                return style;
+                return;
             }
-            catch { return null; }
+
+            string block = StyleMarker + (shamate ? ShamateStyle : ZangaiStyle);
+            string baseText = RemoveBlock(current).TrimEnd();
+            string desired = string.IsNullOrEmpty(baseText) ? block : baseText + "\n" + block;
+            if (persona.Personality != desired)
+            {
+                persona.Personality = desired;
+                if (_syncLogged.Add(pawn.ThingID))
+                    Log.Message("[RTDC 状态] 已将说话风格写入人格设定: " + pawn.LabelShortCap + " -> " + (shamate ? "杀马特火星文" : "葬爱家族"));
+            }
         }
-        private static bool _providerCalled;
+
+        // Strip every line containing our marker; leaves all other (player/RimTalk) text intact.
+        private static string RemoveBlock(string text)
+        {
+            if (string.IsNullOrEmpty(text) || !text.Contains(StyleMarker)) return text;
+            var sb = new StringBuilder();
+            foreach (var line in text.Split('\n'))
+            {
+                if (line.Contains(StyleMarker)) continue;
+                if (sb.Length > 0) sb.Append('\n');
+                sb.Append(line);
+            }
+            return sb.ToString();
+        }
     }
 
     // ===== v1.2.06: BUBBLE PRE-WRAP SANITIZER ("0555FFF" leak fix) =====
