@@ -4770,6 +4770,29 @@ else
             }
             return sb.ToString();
         }
+
+        // v1.2.12: instant strip hook for 环缘水 — the visual effects vanish the moment the pawn
+        // drinks it, so the persona-box line should too (a 5s stale window reads as "didn't work").
+        // Removal is UNCONDITIONAL on suppression state: the potion's whole purpose is clearing,
+        // and in the XML doer order the SpeechCalm hediff may not be applied yet when this runs.
+        // No re-add risk: while SpeechCalm is active TraitEffectsSuppressed keeps the 5s scan
+        // from writing the block back; after it expires the scan restores the style for trait holders.
+        public static void StripStyleNow(Pawn pawn)
+        {
+            try
+            {
+                if (pawn == null) return;
+                if (_personaDef == null) _personaDef = DefDatabase<HediffDef>.GetNamedSilentFail(PersonaHediffDefName);
+                if (_personaDef == null) return;
+                var persona = pawn.health?.hediffSet?.GetFirstHediffOfDef(_personaDef, false) as RimTalk.Data.Hediff_Persona;
+                if (persona == null) return;
+                string current = persona.Personality ?? "";
+                if (!current.Contains(StyleMarker)) return;
+                persona.Personality = RemoveBlock(current);
+                Log.Message("[RTDC 状态] 环缘水生效，已立即从人格设定移除说话风格: " + pawn.LabelShortCap);
+            }
+            catch { }
+        }
     }
 
     // ===== v1.2.06: BUBBLE PRE-WRAP SANITIZER ("0555FFF" leak fix) =====
@@ -5095,6 +5118,9 @@ else
             if (rainbow != null) { pawn.health.RemoveHediff(rainbow); removed = true; }
             Hediff blackWhite = pawn.health.hediffSet.GetFirstHediffOfDef(HediffDef.Named(DynamicColorMod.BlackWhiteHediffDefName));
             if (blackWhite != null) { pawn.health.RemoveHediff(blackWhite); removed = true; }
+            // v1.2.12: also clear the persona-box style line RIGHT NOW (don't wait for the next
+            // 5s PersonaStyleSync scan) so the personality UI matches the vanished visual effects.
+            PersonaStyleSync.StripStyleNow(pawn);
             if (removed) Messages.Message($"{pawn.LabelShort} " + "RTDC_DrinkSoup".Translate(), pawn, MessageTypeDefOf.PositiveEvent);
         }
     }
