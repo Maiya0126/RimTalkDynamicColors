@@ -311,10 +311,28 @@ public bool showDirectionalArrow = true;
         public static Pawn CurrentProcessingPawn = null;
         public static Pawn CurrentRecipientPawn = null;
         public static Harmony harmony;
-        public static string VersionString = "1.2.10";
+        public static string VersionString = "1.2.11";
 
         // ===== 版本事件记录 (仅源码记录，不参与编译/部署/git) =====
-        // 2026-12-25: v1.2.10 开发（玩家反馈：黑白药丸特效记录窗有效、悬浮窗没有）
+        // 2026-12-25: v1.2.11 开发（黑白波浪动画 + 杀马特/葬爱家族彩蛋特质 + AI风格注入）
+        //   1) 黑白特效动画化(方案B)：保留粗体交替结构，明度按字符相位做行进波
+        //      (sin, 饱和度0只动明度, 0x66~0xFF 灰度)，波浪从句首滚向句尾；200ms节流
+        //      内部缓存(_bwCache)+256级灰度hex查表，稳态零分配，分配量约为彩虹1/4
+        //   2) 悬浮窗短路门控: p2Effect!=1 → p2Effect==0，黑白与彩虹同为动画类
+        //   3) 气泡状态机重写: BubbleColorState{RawRef,ColoredRef,EffectKind}，
+        //      彩虹/黑白气泡每帧从RawRef重渲染(内部节流兜底,引用比对免写)；特效结束
+        //      写回原文(修复清凉茶洗不掉气泡颜色)；外来富文本气泡锁定不碰
+        //   4) 新增特质(Defs): RTDC_Shamate 杀马特(社交+2/智力-2, 自动彩虹特效,
+        //      火星文说话) / RTDC_Zangai 葬爱家族(艺术+2/精神崩溃阈值+0.02,
+        //      自动黑白波浪特效, 葬爱风说话)；commonality 0.4 稀有彩蛋，互斥
+        //   5) GetSpeechEffectKind 扩展: 药物hediff → 清语静心抑制 → 特质特效;
+        //      RimTalk_SpeechCalm hediff(180000tick=3天)由环缘水授予，抑制特质
+        //      特效与风格注入，到期复发可再喝
+        //   6) AI风格注入: RimTalkPromptAPI.InjectPawnSection 反射调用(锚 Traits
+        //      类目 After)，provider 按 pawn 特质返回火星文/葬爱风格指令，普通
+        //      pawn 返回 null 自动跳过；注册表被清时每60秒自愈重注册
+        //
+        // 2026-12-25: v1.2.10
         //   1) 修悬浮窗着色丢失说话人上下文的回归：RimTalk v1.2.14 拆掉
         //      BuildFinalRichText 钩子后，悬浮窗改由本模组自调 ColorizeStringCached，
         //      但该调用点没设 CurrentProcessingPawn（主循环里明明有 speaker 变量），
@@ -1365,7 +1383,8 @@ public bool showDirectionalArrow = true;
         // 0 = none, 1 = rainbow (animated — must never be cache-stabilized), 2 = black & white.
         // One cheap hediff scan; called per visible overlay row per frame (RowState skip gate)
         // and by the colorize wrappers. Defs are resolved once via GetNamedSilentFailed (no log spam).
-        private static HediffDef _rainbowHediffDef, _blackWhiteHediffDef;
+        private static HediffDef _rainbowHediffDef, _blackWhiteHediffDef, _speechCalmHediffDef;
+        private static TraitDef _shamateTraitDef, _zangaiTraitDef;
         public static int GetSpeechEffectKind(Pawn pawn)
         {
             if (pawn == null || pawn.Dead || pawn.health == null || pawn.health.hediffSet == null) return 0;
@@ -1382,10 +1401,51 @@ public bool showDirectionalArrow = true;
                 if (_blackWhiteHediffDef == null) _blackWhiteHediffDef = DefDatabase<HediffDef>.GetNamedSilentFail(BlackWhiteHediffDefName);
                 if (_blackWhiteHediffDef != null && hs.HasHediff(_blackWhiteHediffDef)) return 2;
             }
+            // v1.2.11: permanent trait effects (杀马特 = rainbow / 葬爱家族 = B&W wave), suppressed for
+            // 3 in-game days by the 环缘水 "清语静心" hediff (drug effects above are not suppressed —
+            // the soup removes those hediffs outright instead).
+            if (pawn.story != null && pawn.story.traits != null)
+            {
+                if (_speechCalmHediffDef == null) _speechCalmHediffDef = DefDatabase<HediffDef>.GetNamedSilentFail("RimTalk_SpeechCalm");
+                if (_speechCalmHediffDef == null || !hs.HasHediff(_speechCalmHediffDef))
+                {
+                    if (s.enableRainbowEffect)
+                    {
+                        if (_shamateTraitDef == null) _shamateTraitDef = DefDatabase<TraitDef>.GetNamedSilentFail("RTDC_Shamate");
+                        if (_shamateTraitDef != null && pawn.story.traits.HasTrait(_shamateTraitDef)) return 1;
+                    }
+                    if (s.enableBlackWhiteEffect)
+                    {
+                        if (_zangaiTraitDef == null) _zangaiTraitDef = DefDatabase<TraitDef>.GetNamedSilentFail("RTDC_Zangai");
+                        if (_zangaiTraitDef != null && pawn.story.traits.HasTrait(_zangaiTraitDef)) return 2;
+                    }
+                }
+            }
             return 0;
         }
 
-        private static string GenerateRainbowText(string input)
+        // v1.2.11: trait-effect queries shared with the RimTalk prompt hook (suppression-aware —
+        // a pawn under 环缘水's 清语静心 speaks normally and gets no style instruction either).
+        public static bool TraitEffectsSuppressed(Pawn pawn)
+        {
+            if (pawn == null || pawn.health == null || pawn.health.hediffSet == null) return true;
+            if (_speechCalmHediffDef == null) _speechCalmHediffDef = DefDatabase<HediffDef>.GetNamedSilentFail("RimTalk_SpeechCalm");
+            return _speechCalmHediffDef != null && pawn.health.hediffSet.HasHediff(_speechCalmHediffDef);
+        }
+        public static bool HasShamateTrait(Pawn pawn)
+        {
+            if (pawn == null || pawn.story == null || pawn.story.traits == null) return false;
+            if (_shamateTraitDef == null) _shamateTraitDef = DefDatabase<TraitDef>.GetNamedSilentFail("RTDC_Shamate");
+            return _shamateTraitDef != null && pawn.story.traits.HasTrait(_shamateTraitDef);
+        }
+        public static bool HasZangaiTrait(Pawn pawn)
+        {
+            if (pawn == null || pawn.story == null || pawn.story.traits == null) return false;
+            if (_zangaiTraitDef == null) _zangaiTraitDef = DefDatabase<TraitDef>.GetNamedSilentFail("RTDC_Zangai");
+            return _zangaiTraitDef != null && pawn.story.traits.HasTrait(_zangaiTraitDef);
+        }
+
+        public static string GenerateRainbowText(string input)
         {
             float currentTime = Time.realtimeSinceStartup;
             string cacheKey = input;
@@ -1419,18 +1479,52 @@ public bool showDirectionalArrow = true;
             return result;
         }
 
-        private static string GenerateBlackWhiteText(string input)
+        // v1.2.11: gray hex lookup (R=G=B wave values) — precomputed lazily, zero alloc after warmup.
+        private static readonly string[] _grayHex = new string[256];
+        private static string GrayHex(int v) { v = v < 0 ? 0 : (v > 255 ? 255 : v); return _grayHex[v] ?? (_grayHex[v] = v.ToString("X2")); }
+
+        // Black & white wave (v1.2.11 方案B): keeps the alternating bold structure but lets the gray
+        // level travel like a ripple ("piano-key light"). Same self-throttled cache pattern as the
+        // rainbow, with a lazier 200ms refresh (~5 fps feel is plenty for a slow ripple; allocation
+        // is 1/4 of the rainbow's).
+        private static Dictionary<string, RainbowCacheEntry> _bwCache = new Dictionary<string, RainbowCacheEntry>();
+        private const float BlackWhiteCacheUpdateInterval = 0.2f;
+
+        public static string GenerateBlackWhiteText(string input)
         {
+            float currentTime = Time.realtimeSinceStartup;
+            string cacheKey = input;
+            if (_bwCache.TryGetValue(cacheKey, out RainbowCacheEntry cached))
+            {
+                if (currentTime - cached.lastUpdateTime < BlackWhiteCacheUpdateInterval)
+                {
+                    return cached.cachedText;
+                }
+            }
             StringBuilder sb = new StringBuilder();
+            float t = currentTime * 3f;                       // wave phase (rad/s)
+            const float phaseStep = 0.55f;                    // inter-char phase shift (char spacing)
             int cleanCharIndex = 0;
             for (int i = 0; i < input.Length; i++)
             {
                 char c = input[i];
                 if (c == '<') { int closeIndex = input.IndexOf('>', i); if (closeIndex != -1) { sb.Append(input.Substring(i, closeIndex - i + 1)); i = closeIndex; continue; } }
                 if (char.IsWhiteSpace(c)) { sb.Append(c); continue; }
-                if (cleanCharIndex % 2 == 0) sb.Append($"<b><color=#FFFFFF>{c}</color></b>"); else sb.Append($"<color=#666666>{c}</color>"); cleanCharIndex++;
+                float wave = 0.5f + 0.5f * Mathf.Sin(cleanCharIndex * phaseStep - t);
+                int gray = (int)(102f + (255f - 102f) * wave); // 0x66 .. 0xFF
+                string hex = GrayHex(gray);
+                if (cleanCharIndex % 2 == 0) sb.Append($"<b><color=#{hex}{hex}{hex}>{c}</color></b>");
+                else sb.Append($"<color=#{hex}{hex}{hex}>{c}</color>");
+                cleanCharIndex++;
             }
-            return sb.ToString();
+            string result = sb.ToString();
+            _bwCache[cacheKey] = new RainbowCacheEntry { cachedText = result, lastUpdateTime = currentTime };
+            if (_bwCache.Count > 50)
+            {
+                var keysToRemove = _bwCache.OrderBy(x => x.Value.lastUpdateTime).Take(20).Select(x => x.Key).ToList();
+                foreach (var key in keysToRemove) _bwCache.Remove(key);
+            }
+            return result;
         }
 
         private static string GetArchiveName()
@@ -3286,9 +3380,9 @@ public bool showDirectionalArrow = true;
                             Pawn speakerProbe = _pawnInstField?.GetValue(msg) as Pawn;
                             // v1.2.10: speech-effect (rainbow/B&W) state lives OUTSIDE the fingerprint —
                             // drinking/eating or pill expiry must repaint the row without any text ref
-                            // changing. 0=none, 1=rainbow (animated → never allowed to short-circuit),
-                            // 2=black&white (stable once applied; transitions caught by the LastEffect
-                            // compare). Costs one small hediff scan per row per frame.
+                            // changing. 0=none, 1=rainbow (animated), 2=black&white wave (animated
+                            // since v1.2.11) — both never short-circuit. Costs one small hediff scan
+                            // per row per frame.
                             int p2Effect = DynamicColorMod.settings.enableChatColoring
                                 ? DynamicColorMod.GetSpeechEffectKind(speakerProbe)
                                 : 0;
@@ -3306,7 +3400,7 @@ public bool showDirectionalArrow = true;
                                 && rs.FontSize == GetOverlayFontSize()
                                 && rs.RowWidth == inRect.width
                                 && rs.TimeBucket == p2Bucket
-                                && p2Effect == rs.LastEffect && p2Effect != 1)
+                                && p2Effect == rs.LastEffect && p2Effect == 0) // v1.2.11: rainbow AND B&W wave are animated -> never short-circuit
                             {
                                 // STABLE ROW: re-publish the cached direction entry (the FrameDirections
                                 // map is cleared per frame) and skip the whole recompute.
@@ -3540,9 +3634,10 @@ public bool showDirectionalArrow = true;
                                     cm = new ColorizeMemo();
                                     _colorizeCwt.Add(msg, cm);
                                 }
-                                // v1.2.10: skip only when the effect kind is unchanged too (0<->2
-                                // transitions must re-run); kind 1 (rainbow) animates and is NEVER stable.
-                                if (cm.EffectKind == p2Effect && p2Effect != 1
+                                // v1.2.10: skip only when the effect kind is unchanged too (0<->1/2
+                                // transitions must re-run); kinds 1 & 2 (rainbow, B&W wave, v1.2.11)
+                                // animate and are NEVER stable.
+                                if (cm.EffectKind == p2Effect && p2Effect == 0
                                     && ReferenceEquals(cm.DialogueRef, dialogue) && cm.WrittenRef != null
                                     && ReferenceEquals(_dialogueField.GetValue(msg), cm.WrittenRef))
                                 {
@@ -4363,11 +4458,24 @@ else
         private static FieldInfo _pawnField;
         private static FieldInfo _isAnnouncementField;
 
-        // v1.2.09 P2: remember what we already colored per bubble (weak, keyed by bubble object).
-        // The Contains-tag guard already skips colored text, but it still SCANS every frame; a
-        // reference check is cheaper and survives RimTalk rewriting WrappedText (ref changes).
-        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<object, object> _coloredBubbles =
-            new System.Runtime.CompilerServices.ConditionalWeakTable<object, object>();
+        // v1.2.11: full per-bubble colorization state (weak, keyed by the bubble object).
+        //   RawRef     = the plain text RimTalk put into WrappedText (pre-our-colors)
+        //   ColoredRef = the string we last wrote back (ref-matched each frame)
+        //   EffectKind = effect baked into ColoredRef (0 none / 1 rainbow / 2 B&W wave) or
+        //                -1 = foreign rich text (RimTalk/other mod styling) — never touch again
+        // Rainbow and (since v1.2.11) B&W are animated, so colored bubbles are RE-RENDERED from
+        // RawRef each frame; the inner 50ms/200ms throttles make that free between ticks, and the
+        // reference compare skips redundant field writes. When the effect ends (hediff expiry or
+        // 清凉茶) the raw text is written back — the bubble un-colors for real.
+        private class BubbleColorState
+        {
+            public string RawRef;
+            public string ColoredRef;
+            public int EffectKind;
+            public float LastRender;
+        }
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<object, BubbleColorState> _bubbleStates =
+            new System.Runtime.CompilerServices.ConditionalWeakTable<object, BubbleColorState>();
 
         public static void Prefix()
         {
@@ -4402,16 +4510,6 @@ else
                     string wrapped = _wrappedTextField.GetValue(bubble) as string;
                     if (string.IsNullOrEmpty(wrapped)) continue;
 
-                    // Already colored on a previous frame (or generated by RimTalk with rich tags) -> skip.
-                    // v1.2.09 P2: reference check first (cheaper than scanning for tags); falls back to
-                    // the tag scan for text colored by someone else / legacy writes.
-                    if (_coloredBubbles.TryGetValue(bubble, out object doneRef) && ReferenceEquals(doneRef, wrapped)) continue;
-                    if (wrapped.Contains("<color=") || wrapped.Contains("<b>"))
-                    {
-                        _coloredBubbles.Add(bubble, wrapped);
-                        continue;
-                    }
-
                     Pawn pawn = _pawnField?.GetValue(bubble) as Pawn;
 
                     // Announcements keep their own tinted styling (name/type coloring not applied).
@@ -4424,25 +4522,95 @@ else
                     }
                     if (isAnnouncement) continue;
 
-                    // Feed the bubble's pawn as the colorization context (same role IsDrawingBubble plays
-                    // for Interaction Bubbles) so rainbow/self-talk/keyword rules resolve against the speaker.
-                    Pawn prevPawn = DynamicColorMod.CurrentProcessingPawn;
-                    DynamicColorMod.CurrentProcessingPawn = pawn;
-                    string colored;
-                    try
+                    // v1.2.11: state-driven processing (animation + un-color on effect end).
+                    int eff = DynamicColorMod.settings.enableChatColoring
+                        ? DynamicColorMod.GetSpeechEffectKind(pawn)
+                        : 0;
+                    BubbleColorState state;
+                    if (!_bubbleStates.TryGetValue(bubble, out state))
                     {
-                        colored = DynamicColorMod.ColorizeString(wrapped);
+                        state = new BubbleColorState();
+                        _bubbleStates.Add(bubble, state);
                     }
-                    finally
+                    float now = Time.realtimeSinceStartup;
+
+                    Func<int, string, string> render = (kind, raw) =>
                     {
-                        DynamicColorMod.CurrentProcessingPawn = prevPawn;
-                    }
-                    if (colored != wrapped)
+                        if (kind == 1) return DynamicColorMod.GenerateRainbowText(raw);
+                        if (kind == 2) return DynamicColorMod.GenerateBlackWhiteText(raw);
+                        // eff == 0: full pipeline (keyword/self-talk coloring), effect branch no-ops.
+                        Pawn prev = DynamicColorMod.CurrentProcessingPawn;
+                        DynamicColorMod.CurrentProcessingPawn = pawn;
+                        try { return DynamicColorMod.ColorizeString(raw); }
+                        finally { DynamicColorMod.CurrentProcessingPawn = prev; }
+                    };
+
+                    if (state.EffectKind == -1)
                     {
-                        _wrappedTextField.SetValue(bubble, colored);
+                        continue; // foreign rich text (RimTalk styling / other mod): never touch
                     }
-                    _coloredBubbles.Remove(bubble); // CWT on net472 lacks CreateOrReplace; re-add below
-                    _coloredBubbles.Add(bubble, colored);
+
+                    if (state.ColoredRef != null && ReferenceEquals(wrapped, state.ColoredRef))
+                    {
+                        // This is OUR string from a previous frame.
+                        if (eff == 0)
+                        {
+                            if (state.EffectKind != 0)
+                            {
+                                // Effect ended (hediff expired or 清凉茶): re-render from the raw text
+                                // (regular coloring only) — effectively un-colors the bubble.
+                                string styled = render(0, state.RawRef);
+                                if (!ReferenceEquals(styled, wrapped)) _wrappedTextField.SetValue(bubble, styled);
+                                state.ColoredRef = styled;
+                                state.EffectKind = 0;
+                                state.LastRender = now;
+                            }
+                            continue;
+                        }
+                        if (eff == state.EffectKind && now - state.LastRender < (eff == 1 ? 0.05f : 0.2f))
+                            continue; // between animation ticks
+                        string rerendered = render(eff, state.RawRef);
+                        if (!ReferenceEquals(rerendered, wrapped)) _wrappedTextField.SetValue(bubble, rerendered);
+                        state.ColoredRef = rerendered;
+                        state.EffectKind = eff;
+                        state.LastRender = now;
+                        continue;
+                    }
+
+                    if (state.RawRef != null && ReferenceEquals(wrapped, state.RawRef))
+                    {
+                        // Raw text present, not yet colored by us.
+                        if (eff == 0) continue;
+                        string coloredNow = render(eff, wrapped);
+                        if (!ReferenceEquals(coloredNow, wrapped)) _wrappedTextField.SetValue(bubble, coloredNow);
+                        state.ColoredRef = coloredNow;
+                        state.EffectKind = eff;
+                        state.LastRender = now;
+                        continue;
+                    }
+
+                    if (wrapped.Contains("<color=") || wrapped.Contains("<b>"))
+                    {
+                        // External rich text (RimTalk native styling or another mod) — lock this bubble.
+                        state.RawRef = wrapped;
+                        state.ColoredRef = wrapped;
+                        state.EffectKind = -1;
+                        continue;
+                    }
+
+                    // Plain, unseen text → remember as raw base and apply current styling.
+                    state.RawRef = wrapped;
+                    state.ColoredRef = null;
+                    state.EffectKind = 0;
+                    state.LastRender = 0f;
+                    if (eff != 0)
+                    {
+                        string coloredFresh = render(eff, wrapped);
+                        if (!ReferenceEquals(coloredFresh, wrapped)) _wrappedTextField.SetValue(bubble, coloredFresh);
+                        state.ColoredRef = coloredFresh;
+                        state.EffectKind = eff;
+                        state.LastRender = now;
+                    }
                 }
             }
             catch { }
@@ -4457,6 +4625,109 @@ else
         public static void Postfix()
         {
             DynamicColorMod.PerfMonitor_Tick();
+            RimTalkStyleHooks.InstallTick();
+        }
+    }
+
+    // ===== v1.2.11: TRAIT SPEAKING-STYLE INJECTION (杀马特 / 葬爱家族) =====
+    // Registers a RimTalk prompt section (official RimTalkPromptAPI.InjectPawnSection, anchored to
+    // the Traits context) that teaches the AI HOW these pawns speak: 火星文 for 杀马特, 葬爱家族
+    // QQ-space prose for 葬爱家族. The provider returns null for every other pawn so the section
+    // vanishes from those prompts. Reflection-only: missing/older RimTalk degrades gracefully.
+    // ContextHookRegistry may be cleared by RimTalk on reload — the tick re-registers when the
+    // registry reports itself empty.
+    public static class RimTalkStyleHooks
+    {
+        private static bool _installed;
+        private static float _nextCheck;
+        private const string ModId = "MaiyaRimTalkDynamicColors";
+        private const string SectionName = "RTDC说话风格";
+
+        private const string ShamateStyle =
+            "说话风格（必须遵守）：这个人的说话方式完全模仿2008年中国互联网的『杀马特』非主流文化。" +
+            "使用火星文：把『我』写作『莪』、『你』写作『伱』、『的』写作『啲』，简繁混排，偶尔插入装饰符号如 灬、℡、╰☆╮、↘、ヾ。" +
+            "内容围绕TA引以为傲的杀马特发型、疼痛青春、被家人误解的心酸与倔强、对非主流审美的死忠。" +
+            "语气做作浮夸但内心真诚，句尾常拖『~』或『...』。每句话都必须体现火星文风格。";
+
+        private const string ZangaiStyle =
+            "说话风格（必须遵守）：这个人的说话方式完全模仿『葬爱家族』的QQ空间非主流文风。" +
+            "多愁善感，为赋新词强说愁。常用繁体字，自称可用『殇』、『莪』，意象离不开烟雨、残月、泪、彼岸花、天涯。" +
+            "多用短句、省略号，像伤感QQ签名一样对一切下结论（例：『幸福，硪不配拥有。』）。" +
+            "情绪永远是淡淡的忧伤与失望，但仍在默默等待一个不辜负TA的人。每句话都必须体现这种风格。";
+
+        private static MethodInfo _injectMethod;
+        private static PropertyInfo _hasInjectionsProp;
+        private static object _traitsCategory;
+        private static object _afterPosition;
+
+        public static void InstallTick()
+        {
+            if (_installed && Time.realtimeSinceStartup < _nextCheck) return;
+            _nextCheck = Time.realtimeSinceStartup + 60f;
+            try
+            {
+                System.Reflection.Assembly rt = null;
+                foreach (var a in AppDomain.CurrentDomain.GetAssemblies()) { if (a.GetName().Name == "RimTalk") { rt = a; break; } }
+                if (rt == null) return;
+                Type api = rt.GetType("RimTalk.API.RimTalkPromptAPI");
+                if (api == null) return;
+
+                if (_injectMethod == null)
+                {
+                    foreach (var m in api.GetMethods())
+                    {
+                        if (m.Name != "InjectPawnSection") continue;
+                        var ps = m.GetParameters();
+                        if (ps.Length >= 5
+                            && ps[0].ParameterType == typeof(string)
+                            && ps[1].ParameterType == typeof(string)
+                            && ps[4].ParameterType == typeof(Func<Pawn, string>))
+                        {
+                            _injectMethod = m;
+                            _hasInjectionsProp = api.GetProperty("HasAnyInjections", BindingFlags.Public | BindingFlags.Static);
+                            Type pawnCategories = rt.GetType("RimTalk.API.ContextCategories+Pawn");
+                            _traitsCategory = pawnCategories != null ? AccessTools.Field(pawnCategories, "Traits")?.GetValue(null) : null;
+                            _afterPosition = Enum.Parse(ps[3].ParameterType, "After"); // InjectPosition.After
+                            break;
+                        }
+                    }
+                }
+                if (_injectMethod == null || _traitsCategory == null) return;
+
+                if (_installed)
+                {
+                    // Re-register only when RimTalk cleared its registry (settings reload etc.).
+                    // If we can't check, do nothing — duplicates would inject the section twice.
+                    if (_hasInjectionsProp == null || (bool)_hasInjectionsProp.GetValue(null)) return;
+                }
+
+                var provider = new Func<Pawn, string>(ProvideSpeechStyle);
+                _injectMethod.Invoke(null, new object[] { ModId, SectionName, _traitsCategory, _afterPosition, provider, 50 });
+                _installed = true;
+                Verse.Log.Message("[RTDC] 特质说话风格已接入 RimTalk prompt (杀马特/葬爱家族)");
+            }
+            catch (Exception e)
+            {
+                _installed = true; // don't spam; one-shot failure is final for this session
+                DynamicColorMod.ErrorOnce("stylehook", "[RTDC] RimTalk prompt hook install failed: " + e.Message);
+            }
+        }
+
+        // Called by RimTalk for every pawn during prompt building. Null = "no section for this pawn".
+        public static string ProvideSpeechStyle(Pawn pawn)
+        {
+            try
+            {
+                var s = DynamicColorMod.settings;
+                if (s == null || !s.isGlobalEnabled) return null;
+                bool shamate = DynamicColorMod.HasShamateTrait(pawn);
+                bool zangai = DynamicColorMod.HasZangaiTrait(pawn);
+                if (!shamate && !zangai) return null;
+                if (DynamicColorMod.TraitEffectsSuppressed(pawn)) return null; // 清语静心: quiet 3 days
+                if (shamate) return ShamateStyle;
+                return ZangaiStyle;
+            }
+            catch { return null; }
         }
     }
 

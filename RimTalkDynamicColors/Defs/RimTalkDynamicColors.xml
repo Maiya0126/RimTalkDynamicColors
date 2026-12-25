@@ -168,6 +168,10 @@
       </ingestHoldOffsetStanding>
       <outcomeDoers>
         <li Class="RimTalkDynamicColors.IngestionOutcomeDoer_RemoveRimTalkEffects" />
+        <li Class="IngestionOutcomeDoer_GiveHediff">
+          <hediffDef>RimTalk_SpeechCalm</hediffDef>
+          <severity>1.0</severity>
+        </li>
       </outcomeDoers>
     </ingestible>
 
@@ -194,5 +198,68 @@
       <MedicineHerbal>1</MedicineHerbal>
     </costList>
   </ThingDef>
+
+  <!-- v1.2.11: 环缘水带来的"静心"状态。抑制杀马特/葬爱家族特质的说话特效 3 天（糖果/药丸给的
+       彩虹黑白是药物状态，走 RemoveRimTalkEffects 直接清除不变）。到期后本性复发，可再喝。 -->
+  <HediffDef>
+    <defName>RimTalk_SpeechCalm</defName>
+    <label>清语静心</label>
+    <description>喝下环缘水后的宁静。语言的幻觉暂时退去，说话恢复了平常的样子。（抑制杀马特/葬爱家族的说话特效与口音）</description>
+    <hediffClass>HediffWithComps</hediffClass>
+    <defaultLabelColor>(0.5, 0.7, 0.9)</defaultLabelColor>
+    <isBad>false</isBad>
+    <comps>
+      <li Class="HediffCompProperties_Disappears">
+        <disappearsAfterTicks>180000</disappearsAfterTicks>
+        <showRemainingTime>true</showRemainingTime>
+      </li>
+    </comps>
+  </HediffDef>
+
+  <!-- v1.2.11: 彩蛋特质——杀马特。自动获得彩虹之语特效（在 C# 里经 GetSpeechEffectKind 判定），
+       AI 说话经 RimTalk prompt 注入为火星文风格。环缘水可抑制 3 天。 -->
+  <TraitDef>
+    <defName>RTDC_Shamate</defName>
+    <commonality>0.4</commonality>
+    <degreeDatas>
+      <li>
+        <label>杀马特</label>
+        <degree>0</degree>
+        <commonality>0.4</commonality>
+        <description>此人顶着一头孔雀开屏般的发型，是2008年那场审美风暴最后的守望者。社交+2（发型即气场），智力-2（心思全在打理头发上）。说话自带流光溢彩的火星文（自动获得彩虹之语效果），喝下环缘水能让TA安静三天——但发型不死，风潮不灭。</description>
+        <skillGains>
+          <Social>2</Social>
+          <Intellectual>-2</Intellectual>
+        </skillGains>
+        <conflictingTraits>
+          <li>RTDC_Zangai</li>
+        </conflictingTraits>
+      </li>
+    </degreeDatas>
+  </TraitDef>
+
+  <!-- v1.2.11: 彩蛋特质——葬爱家族。自动获得黑白药丸特效（v1.2.11 起为灰度波浪动画），
+       AI 说话经 prompt 注入为葬爱家族文风。环缘水可抑制 3 天。 -->
+  <TraitDef>
+    <defName>RTDC_Zangai</defName>
+    <commonality>0.4</commonality>
+    <degreeDatas>
+      <li>
+        <label>葬爱家族</label>
+        <degree>0</degree>
+        <commonality>0.4</commonality>
+        <description>此人眼里常含泪水，忧伤比头发丝还多。艺术+2（伤感即灵感），精神崩溃临界点提高少许（更容易emo，哭完这一场，生活还得继续）。说话自带黑白分明的忧郁（自动获得黑白药丸效果），喝下环缘水能让TA安静三天——但请理解，不是TA想忧伤，是忧伤选中了TA。</description>
+        <skillGains>
+          <Artistic>2</Artistic>
+        </skillGains>
+        <statOffsets>
+          <MentalBreakThreshold>0.02</MentalBreakThreshold>
+        </statOffsets>
+        <conflictingTraits>
+          <li>RTDC_Shamate</li>
+        </conflictingTraits>
+      </li>
+    </degreeDatas>
+  </TraitDef>
 
 </Defs>
