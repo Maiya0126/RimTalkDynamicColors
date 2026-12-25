@@ -4703,7 +4703,7 @@ else
 
         public static void InstallTick()
         {
-            if (_installed && Time.realtimeSinceStartup < _nextCheck) return;
+            if (_installed && _ctxPatched && Time.realtimeSinceStartup < _nextCheck) return;
             _nextCheck = Time.realtimeSinceStartup + 60f;
             try
             {
@@ -4752,10 +4752,64 @@ else
                 _installed = true; // don't spam; one-shot failure is final for this session
                 DynamicColorMod.ErrorOnce("stylehook", "[RTDC] RimTalk prompt hook install failed: " + e.Message);
             }
+
+            // ===== v1.2.12: DIRECT prompt patch (independent of the injection API) =====
+            // The user was right: the AI reads the pawn's persona context in the prompt, so the
+            // most reliable route is appending the style directive straight into that context.
+            // Patched target: PromptService.CreatePawnContext(Pawn, InfoLevel) -> string. Its return
+            // value becomes the "[P1] <name> ... " persona section verbatim (BuildContext stores it
+            // in PawnState.Context) regardless of InfoLevel/template variables. The injection-API
+            // route above only fires on {{ profile }}-style paths, so this patch is the primary
+            // guarantee and the API hook stays as a redundant amplifier.
+            if (!_ctxPatched && DynamicColorMod.harmony != null)
+            {
+                try
+                {
+                    foreach (var a in AppDomain.CurrentDomain.GetAssemblies())
+                    {
+                        if (a.GetName().Name != "RimTalk") continue;
+                        Type svc = a.GetType("RimTalk.Service.PromptService");
+                        MethodInfo m = svc != null
+                            ? svc.GetMethod("CreatePawnContext", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)
+                            : null;
+                        if (m == null) break;
+                        DynamicColorMod.harmony.Patch(m,
+                            postfix: new HarmonyMethod(typeof(RimTalkStyleHooks), nameof(PatchPawnContext)));
+                        _ctxPatched = true;
+                        Verse.Log.Message("[RTDC] 说话风格已直接挂接 RimTalk 人格上下文 (CreatePawnContext)");
+                        break;
+                    }
+                }
+                catch (Exception e)
+                {
+                    _ctxPatched = true; // one-shot failure is final for this session
+                    DynamicColorMod.ErrorOnce("ctxpatch", "[RTDC] CreatePawnContext 挂接失败: " + e.Message);
+                }
+            }
         }
 
-        // Called by RimTalk for every pawn during prompt building. Null = "no section for this pawn".
-        public static string ProvideSpeechStyle(Pawn pawn)
+        private static bool _ctxPatched;
+        private static readonly HashSet<string> _ctxStyleLogged = new HashSet<string>();
+
+        // Postfix on PromptService.CreatePawnContext: append the style directive to the persona
+        // context text itself. Runs for every pawn context build; text-only append, no allocation
+        // beyond one string concat for styled pawns (null for everyone else).
+        public static void PatchPawnContext(Pawn pawn, ref string __result)
+        {
+            if (pawn == null || string.IsNullOrEmpty(__result)) return;
+            string style = GetStyleForPawn(pawn);
+            if (style == null) return;
+            __result = __result.TrimEnd() + "\n" + style;
+            if (_ctxStyleLogged.Add(pawn.ThingID))
+            {
+                bool shamate = style == ShamateStyle;
+                Verse.Log.Message("[RTDC 状态] 人格上下文已含说话风格: " + pawn.LabelShortCap + " -> " + (shamate ? "杀马特火星文" : "葬爱家族"));
+            }
+        }
+
+        // v1.2.12: pure helper (no diag noise) — resolves which style directive applies to this pawn
+        // right now: trait check + 清语静心 suppression gate. Null = no style / suppressed.
+        public static string GetStyleForPawn(Pawn pawn)
         {
             try
             {
@@ -4763,6 +4817,18 @@ else
                 if (s == null || !s.isGlobalEnabled) return null;
                 bool shamate = DynamicColorMod.HasShamateTrait(pawn);
                 bool zangai = DynamicColorMod.HasZangaiTrait(pawn);
+                if (!shamate && !zangai) return null;
+                if (DynamicColorMod.TraitEffectsSuppressed(pawn)) return null; // 清语静心: quiet 3 days
+                return shamate ? ShamateStyle : ZangaiStyle;
+            }
+            catch { return null; }
+        }
+
+        // Called by RimTalk for every pawn during prompt building. Null = "no section for this pawn".
+        public static string ProvideSpeechStyle(Pawn pawn)
+        {
+            try
+            {
                 // v1.2.12 diag: soft one-shot proof that RimTalk actually invokes this provider
                 // (registered hooks are consumed ONLY via {{ profile }}-based paths, not {{ traits }}).
                 if (!_providerCalled)
@@ -4770,18 +4836,12 @@ else
                     _providerCalled = true;
                     DynamicColorMod.DiagOnce("styleProv", "说话风格provider已被RimTalk调用 (provider invoked: " + (pawn?.LabelShortCap ?? "null") + ")");
                 }
-                if (!shamate && !zangai) return null;
-                // v1.2.12 diag: per-pawn one-shot record of what the provider decides, so a retest
-                // can distinguish "style provided but AI ignored it" from "style never provided".
-                if (DynamicColorMod.TraitEffectsSuppressed(pawn))
-                {
-                    DynamicColorMod.DiagOnce("styleSup:" + pawn.ThingID, "说话风格被清语静心抑制: " + pawn.LabelShortCap);
-                    return null; // 清语静心: quiet 3 days
-                }
+                string style = GetStyleForPawn(pawn);
+                if (style == null) return null;
+                bool shamate = DynamicColorMod.HasShamateTrait(pawn);
                 DynamicColorMod.DiagOnce("style:" + pawn.ThingID,
                     "说话风格已注入prompt: " + pawn.LabelShortCap + " -> " + (shamate ? "杀马特火星文" : "葬爱家族"));
-                if (shamate) return ShamateStyle;
-                return ZangaiStyle;
+                return style;
             }
             catch { return null; }
         }
