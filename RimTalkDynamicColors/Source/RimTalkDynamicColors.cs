@@ -1120,6 +1120,7 @@ public bool showDirectionalArrow = true;
         private static readonly LinkedList<string> _colorizeLru = new LinkedList<string>();
         private static readonly Dictionary<string, string> _colorizeMemo = new Dictionary<string, string>();
         private const int ColorizeMemoCapacity = 96;
+        private static float _bwDiagTime = -9999f;
 
         public static string ColorizeStringCached(string plainInput)
         {
@@ -1135,7 +1136,17 @@ public bool showDirectionalArrow = true;
             {
                 int eff = GetSpeechEffectKind(CurrentProcessingPawn);
                 if (eff == 1) return GenerateRainbowText(plainInput);
-                if (eff == 2) return ColorizeString(plainInput);
+                if (eff == 2)
+                {
+                    // v1.2.12 diag: 60s-throttled proof the B&W path is being taken with WHICH pawn
+                    // context — isolates "effect never fires" from "fires but display overwrites".
+                    if (Time.unscaledTime - _bwDiagTime > 60f)
+                    {
+                        _bwDiagTime = Time.unscaledTime;
+                        ErrorOnce("bwoverlay", "[RTDC] 黑白特效着色命中: pawn=" + (CurrentProcessingPawn?.LabelShortCap ?? "null") + " len=" + plainInput.Length);
+                    }
+                    return ColorizeString(plainInput);
+                }
             }
             string cached;
             if (_colorizeMemo.TryGetValue(plainInput, out cached))
@@ -4722,6 +4733,13 @@ else
                 if (s == null || !s.isGlobalEnabled) return null;
                 bool shamate = DynamicColorMod.HasShamateTrait(pawn);
                 bool zangai = DynamicColorMod.HasZangaiTrait(pawn);
+                // v1.2.12 diag: one-shot proof that RimTalk actually invokes this provider (registered
+                // hooks are consumed ONLY via {{ profile }}-based paths, not {{ traits }}).
+                if (!_providerCalled)
+                {
+                    _providerCalled = true;
+                    DynamicColorMod.ErrorOnce("styleProv", "[RTDC] 说话风格provider首次被RimTalk调用 (provider invoked: " + (pawn?.LabelShortCap ?? "null") + ")");
+                }
                 if (!shamate && !zangai) return null;
                 if (DynamicColorMod.TraitEffectsSuppressed(pawn)) return null; // 清语静心: quiet 3 days
                 if (shamate) return ShamateStyle;
@@ -4729,6 +4747,7 @@ else
             }
             catch { return null; }
         }
+        private static bool _providerCalled;
     }
 
     // ===== v1.2.06: BUBBLE PRE-WRAP SANITIZER ("0555FFF" leak fix) =====
