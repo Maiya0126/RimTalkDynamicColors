@@ -311,9 +311,24 @@ public bool showDirectionalArrow = true;
         public static Pawn CurrentProcessingPawn = null;
         public static Pawn CurrentRecipientPawn = null;
         public static Harmony harmony;
-        public static string VersionString = "1.2.11";
+        public static string VersionString = "1.2.12";
 
         // ===== 版本事件记录 (仅源码记录，不参与编译/部署/git) =====
+        // 2026-12-25: v1.2.12 开发（实测三问题修复）
+        //   1) 修气泡全白回归：v1.2.11 气泡状态机里 RawRef命中与未见文本两个分支
+        //      都存在"eff==0 只记录不渲染"的死路 → 无特效小人的气泡永不keyword
+        //      着色（v1.2.10 及以前首见即渲染所以正常）。现两分支无条件 render，
+        //      eff=0 走完整 keyword 着色并记录 ColoredRef 实现稳态跳过
+        //   2) 修悬浮窗黑白失效：特效改由行内解析的 speaker 直接计算 effColor 并
+        //      直调 GenerateRainbowText/GenerateBlackWhiteText，不再依赖
+        //      CurrentProcessingPawn 静态链（诊断显示 bwoverlay 只命中一次，静态
+        //      链路在帧间不可靠）；无特效行照旧走 memo 管线，P1/P2 性能成果保留
+        //   3) 诊断日志全面降级为 Log.Message 白字（DiagOnce/DiagThrottled），
+        //      不再用红色 Log.Error 吓玩家；新增 ovleff（悬浮窗特效判定，60s节流）
+        //      与 style 类别日志（style:/styleSup:/styleProv，每 pawn一次性）
+        //   4) conflictingTraits 位置修正与特质description风格保底随 26deb46
+        //      先行发布（无版本号）
+        //
         // 2026-12-25: v1.2.11 开发（黑白波浪动画 + 杀马特/葬爱家族彩蛋特质 + AI风格注入）
         //   1) 黑白特效动画化(方案B)：保留粗体交替结构，明度按字符相位做行进波
         //      (sin, 饱和度0只动明度, 0x66~0xFF 灰度)，波浪从句首滚向句尾；200ms节流
@@ -561,6 +576,21 @@ public bool showDirectionalArrow = true;
         public static void ErrorOnce(string key, string message)
         {
             if (_loggedOnceKeys.Add(key)) Log.Error("[RimTalk DynamicColors] " + message);
+        }
+
+        // v1.2.12: soft diagnostics — same once/throttle semantics but Log.Message (white).
+        // Players mistook the red ErrorOnce lines for crashes; these are informational only.
+        public static void DiagOnce(string key, string message)
+        {
+            if (_loggedOnceKeys.Add(key)) Log.Message("[RTDC 状态] " + message);
+        }
+        private static readonly Dictionary<string, float> _diagThrottle = new Dictionary<string, float>();
+        public static void DiagThrottled(string key, float seconds, string message)
+        {
+            float diagNow = Time.realtimeSinceStartup;
+            if (_diagThrottle.TryGetValue(key, out float last) && diagNow - last < seconds) return;
+            _diagThrottle[key] = diagNow;
+            Log.Message("[RTDC 诊断] " + message);
         }
 
         // GC monitor: default OFF. When ON, logs one [RTDC Perf] line every 5s of game time.
@@ -1120,7 +1150,6 @@ public bool showDirectionalArrow = true;
         private static readonly LinkedList<string> _colorizeLru = new LinkedList<string>();
         private static readonly Dictionary<string, string> _colorizeMemo = new Dictionary<string, string>();
         private const int ColorizeMemoCapacity = 96;
-        private static float _bwDiagTime = -9999f;
 
         public static string ColorizeStringCached(string plainInput)
         {
@@ -1128,25 +1157,14 @@ public bool showDirectionalArrow = true;
             // v1.2.10: speech-effect rows must BYPASS the text-keyed memo. The memo is keyed by the
             // plain input only, so (a) a medicated pawn's text could collide with a normal pawn's
             // cached plain result, and (b) a rainbow row would freeze on one cached animation frame.
-            // Rainbow is self-cached at 50ms inside GenerateRainbowText; B&W is deterministic and
-            // reroutes through the hediff branch of ColorizeStringInternal. Per-row callers (the
-            // overlay) additionally short-circuit via ColorizeMemo.EffectKind, so this only runs on
-            // effect transitions or rainbow refresh ticks.
+            // v1.2.12: the overlay renders effect rows directly from the row's own speaker, so this
+            // bypass now only serves hypothetical future callers — kept as a safety net because it is
+            // cheap and prevents the cross-pawn memo pollution from ever returning.
             if (settings != null && settings.isGlobalEnabled && settings.enableChatColoring)
             {
                 int eff = GetSpeechEffectKind(CurrentProcessingPawn);
                 if (eff == 1) return GenerateRainbowText(plainInput);
-                if (eff == 2)
-                {
-                    // v1.2.12 diag: 60s-throttled proof the B&W path is being taken with WHICH pawn
-                    // context — isolates "effect never fires" from "fires but display overwrites".
-                    if (Time.unscaledTime - _bwDiagTime > 60f)
-                    {
-                        _bwDiagTime = Time.unscaledTime;
-                        ErrorOnce("bwoverlay", "[RTDC] 黑白特效着色命中: pawn=" + (CurrentProcessingPawn?.LabelShortCap ?? "null") + " len=" + plainInput.Length);
-                    }
-                    return ColorizeString(plainInput);
-                }
+                if (eff == 2) return ColorizeString(plainInput);
             }
             string cached;
             if (_colorizeMemo.TryGetValue(plainInput, out cached))
@@ -3630,12 +3648,21 @@ public bool showDirectionalArrow = true;
                             string colorizedDialogue = dialogue;
                             if (DynamicColorMod.settings.enableChatColoring && !string.IsNullOrEmpty(dialogue))
                             {
-                                // v1.2.10: give the colorizer the speaker's context. Hediff effects
-                                // (rainbow candy / B&W pill) resolve their pawn via CurrentProcessingPawn.
-                                // RimTalk v1.2.14 removed its BuildFinalRichText hook and this call site
-                                // never re-set the pawn, so overlay rows silently lost ALL speech effects
-                                // while the history/bubble/participants paths (which do set it) kept
-                                // working — exactly the "history has the effect, overlay doesn't" report.
+                                // v1.2.12: resolve the render effect INLINE from the row's own resolved
+                                // speaker instead of trusting the CurrentProcessingPawn static chain:
+                                // B&W colored fine in bubbles but degraded to plain keyword coloring
+                                // here, so the pill row never showed its effect. p2Effect (probe-based)
+                                // is reused when non-zero; when the PawnInstance field is missing we
+                                // re-check against the name-resolved speaker.
+                                int effColor = p2Effect;
+                                if (effColor == 0 && speaker != null)
+                                    effColor = DynamicColorMod.GetSpeechEffectKind(speaker);
+                                if (effColor != 0)
+                                    DynamicColorMod.DiagThrottled("ovleff", 60f,
+                                        "悬浮窗特效: speaker=" + (speaker?.LabelShortCap ?? "null") +
+                                        " probe=" + (speakerProbe?.LabelShortCap ?? "null") +
+                                        " eff=" + effColor + " len=" + dialogue.Length);
+
                                 Pawn prevProcessingPawn = DynamicColorMod.CurrentProcessingPawn;
                                 if (speaker != null) DynamicColorMod.CurrentProcessingPawn = speaker;
 
@@ -3648,7 +3675,7 @@ public bool showDirectionalArrow = true;
                                 // v1.2.10: skip only when the effect kind is unchanged too (0<->1/2
                                 // transitions must re-run); kinds 1 & 2 (rainbow, B&W wave, v1.2.11)
                                 // animate and are NEVER stable.
-                                if (cm.EffectKind == p2Effect && p2Effect == 0
+                                if (cm.EffectKind == effColor && effColor == 0
                                     && ReferenceEquals(cm.DialogueRef, dialogue) && cm.WrittenRef != null
                                     && ReferenceEquals(_dialogueField.GetValue(msg), cm.WrittenRef))
                                 {
@@ -3662,14 +3689,19 @@ public bool showDirectionalArrow = true;
                                     string plainDialogue = dialogue.IndexOf('<') >= 0
                                         ? DynamicColorMod.SanitizeBrokenTags(DynamicColorMod.StripTagsCached(dialogue))
                                         : DynamicColorMod.SanitizeBrokenTags(dialogue);
-                                    colorizedDialogue = DynamicColorMod.ColorizeStringCached(plainDialogue);
+                                    // v1.2.12: effect rows render DIRECTLY (both renderers self-throttle
+                                    // and need no pawn context); only plain rows go through the memoized
+                                    // keyword pipeline.
+                                    if (effColor == 1) colorizedDialogue = DynamicColorMod.GenerateRainbowText(plainDialogue);
+                                    else if (effColor == 2) colorizedDialogue = DynamicColorMod.GenerateBlackWhiteText(plainDialogue);
+                                    else colorizedDialogue = DynamicColorMod.ColorizeStringCached(plainDialogue);
                                     if (colorizedDialogue != dialogue)
                                     {
                                         _dialogueField.SetValue(msg, colorizedDialogue);
                                     }
                                     cm.DialogueRef = dialogue;
                                     cm.WrittenRef = colorizedDialogue;
-                                    cm.EffectKind = p2Effect;
+                                    cm.EffectKind = effColor;
                                 }
                                 DynamicColorMod.CurrentProcessingPawn = prevProcessingPawn;
                             }
@@ -4590,8 +4622,11 @@ else
 
                     if (state.RawRef != null && ReferenceEquals(wrapped, state.RawRef))
                     {
-                        // Raw text present, not yet colored by us.
-                        if (eff == 0) continue;
+                        // Raw text known but not (yet) colored by us: apply the current styling —
+                        // keyword coloring when eff==0, effect rendering otherwise.
+                        // v1.2.12 FIX: the old "if (eff == 0) continue;" recorded the raw text but
+                        // NEVER ran the keyword pipeline, so bubbles of pawns WITHOUT an effect
+                        // stayed permanently all-white while their overlay rows colored fine.
                         string coloredNow = render(eff, wrapped);
                         if (!ReferenceEquals(coloredNow, wrapped)) _wrappedTextField.SetValue(bubble, coloredNow);
                         state.ColoredRef = coloredNow;
@@ -4609,19 +4644,14 @@ else
                         continue;
                     }
 
-                    // Plain, unseen text → remember as raw base and apply current styling.
+                    // Plain, unseen text → remember raw base and apply current styling immediately
+                    // (keyword coloring for eff==0, effect strings otherwise — no one-frame white gap).
                     state.RawRef = wrapped;
-                    state.ColoredRef = null;
-                    state.EffectKind = 0;
-                    state.LastRender = 0f;
-                    if (eff != 0)
-                    {
-                        string coloredFresh = render(eff, wrapped);
-                        if (!ReferenceEquals(coloredFresh, wrapped)) _wrappedTextField.SetValue(bubble, coloredFresh);
-                        state.ColoredRef = coloredFresh;
-                        state.EffectKind = eff;
-                        state.LastRender = now;
-                    }
+                    string styledFresh = render(eff, wrapped);
+                    if (!ReferenceEquals(styledFresh, wrapped)) _wrappedTextField.SetValue(bubble, styledFresh);
+                    state.ColoredRef = styledFresh;
+                    state.EffectKind = eff;
+                    state.LastRender = now;
                 }
             }
             catch { }
@@ -4733,15 +4763,23 @@ else
                 if (s == null || !s.isGlobalEnabled) return null;
                 bool shamate = DynamicColorMod.HasShamateTrait(pawn);
                 bool zangai = DynamicColorMod.HasZangaiTrait(pawn);
-                // v1.2.12 diag: one-shot proof that RimTalk actually invokes this provider (registered
-                // hooks are consumed ONLY via {{ profile }}-based paths, not {{ traits }}).
+                // v1.2.12 diag: soft one-shot proof that RimTalk actually invokes this provider
+                // (registered hooks are consumed ONLY via {{ profile }}-based paths, not {{ traits }}).
                 if (!_providerCalled)
                 {
                     _providerCalled = true;
-                    DynamicColorMod.ErrorOnce("styleProv", "[RTDC] 说话风格provider首次被RimTalk调用 (provider invoked: " + (pawn?.LabelShortCap ?? "null") + ")");
+                    DynamicColorMod.DiagOnce("styleProv", "说话风格provider已被RimTalk调用 (provider invoked: " + (pawn?.LabelShortCap ?? "null") + ")");
                 }
                 if (!shamate && !zangai) return null;
-                if (DynamicColorMod.TraitEffectsSuppressed(pawn)) return null; // 清语静心: quiet 3 days
+                // v1.2.12 diag: per-pawn one-shot record of what the provider decides, so a retest
+                // can distinguish "style provided but AI ignored it" from "style never provided".
+                if (DynamicColorMod.TraitEffectsSuppressed(pawn))
+                {
+                    DynamicColorMod.DiagOnce("styleSup:" + pawn.ThingID, "说话风格被清语静心抑制: " + pawn.LabelShortCap);
+                    return null; // 清语静心: quiet 3 days
+                }
+                DynamicColorMod.DiagOnce("style:" + pawn.ThingID,
+                    "说话风格已注入prompt: " + pawn.LabelShortCap + " -> " + (shamate ? "杀马特火星文" : "葬爱家族"));
                 if (shamate) return ShamateStyle;
                 return ZangaiStyle;
             }
