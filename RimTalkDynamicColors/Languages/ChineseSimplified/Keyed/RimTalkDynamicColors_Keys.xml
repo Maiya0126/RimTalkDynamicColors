@@ -59,6 +59,8 @@
 	<RTDC_EnableRainbow>彩虹文字特效</RTDC_EnableRainbow>
 	<RTDC_EnableRainbowDesc>启用“喝了彩虹汤”后的动态彩虹字效果。</RTDC_EnableRainbowDesc>
 	<RTDC_EnableBW>黑白文字特效</RTDC_EnableBW>
+	<RTDC_RespectForeignRichText>保留外来富文本</RTDC_RespectForeignRichText>
+	<RTDC_RespectForeignRichTextDesc>与其他对话染色模组（如 RimTalk 显示优化类）共存：开启后悬浮窗对话正文中已有的完整颜色标签不再被清除重染，只修复残缺的标签代码，本模组的关键词染色在该行跳过。默认关闭。</RTDC_RespectForeignRichTextDesc>
 	<RTDC_EnableBWDesc>启用“喝了墨水汤”后的黑白字效果。</RTDC_EnableBWDesc>
 	<RTDC_DrinkSoup>喝了解药汤，文字恢复正常了。</RTDC_DrinkSoup>
 	<RTDC_DataManage>数据管理</RTDC_DataManage>

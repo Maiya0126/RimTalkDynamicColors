@@ -60,6 +60,8 @@
 	<RTDC_EnableRainbowDesc>Включить анимированный радужный эффект текста.</RTDC_EnableRainbowDesc>
 	<RTDC_EnableBW>Чёрно-белый эффект</RTDC_EnableBW>
 	<RTDC_EnableBWDesc>Включить чёрно-белый эффект текста.</RTDC_EnableBWDesc>
+	<RTDC_RespectForeignRichText>Сохранять чужое форматирование</RTDC_RespectForeignRichText>
+	<RTDC_RespectForeignRichTextDesc>Совместимость с другими модами окраски диалогов: корректные цветовые теги в тексте диалога сохраняются вместо удаления и перекраски, покраска ключевых слов для таких строк пропускается. Удаляются только повреждённые теги. По умолчанию выключено.</RTDC_RespectForeignRichTextDesc>
 	<RTDC_DrinkSoup>выпил чистый суп, и текст вернулся в норму.</RTDC_DrinkSoup>
 	<RTDC_DataManage>Управление данными</RTDC_DataManage>
 	<RTDC_ManageNames>Свои цвета имён</RTDC_ManageNames>

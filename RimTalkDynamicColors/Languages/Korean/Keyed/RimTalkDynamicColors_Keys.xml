@@ -60,6 +60,8 @@
 	<RTDC_EnableRainbowDesc>애니메이션 무지개 텍스트 효과를 활성화합니다.</RTDC_EnableRainbowDesc>
 	<RTDC_EnableBW>흑백 효과</RTDC_EnableBW>
 	<RTDC_EnableBWDesc>흑백 텍스트 효과를 활성화합니다.</RTDC_EnableBWDesc>
+	<RTDC_RespectForeignRichText>외부 리치 텍스트 존중</RTDC_RespectForeignRichText>
+	<RTDC_RespectForeignRichTextDesc>다른 대화 색상 모드와의 공존: 오버레이 대화에 이미 있는 정상 컬러 태그를 지우지 않고 그대로 표시하며 해당 줄에는 키워드 색상을 적용하지 않습니다. 깨진 태그만 복구합니다. 기본값은 꺼짐.</RTDC_RespectForeignRichTextDesc>
 	<RTDC_DrinkSoup>맑은 수프를 마시고 텍스트가 정상으로 돌아왔습니다.</RTDC_DrinkSoup>
 	<RTDC_DataManage>데이터 관리</RTDC_DataManage>
 	<RTDC_ManageNames>커스텀 이름 색상</RTDC_ManageNames>

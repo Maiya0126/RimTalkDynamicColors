@@ -60,6 +60,8 @@
 	<RTDC_EnableRainbowDesc>アニメーションする虹色テキスト効果を有効にします。</RTDC_EnableRainbowDesc>
 	<RTDC_EnableBW>白黒エフェクト</RTDC_EnableBW>
 	<RTDC_EnableBWDesc>白黒テキスト効果を有効にします。</RTDC_EnableBWDesc>
+	<RTDC_RespectForeignRichText>外部リッチテキストを尊重</RTDC_RespectForeignRichText>
+	<RTDC_RespectForeignRichTextDesc>他の会話着色MODとの共存：オーバーレイの会話文に既にある正しいカラータグを剥がさずそのまま表示し、キーワード着色はその行でスキップします。壊れたタグのみ修復。既定はオフ。</RTDC_RespectForeignRichTextDesc>
 	<RTDC_DrinkSoup>クリアスープを飲み、テキストが正常に戻りました。</RTDC_DrinkSoup>
 	<RTDC_DataManage>データ管理</RTDC_DataManage>
 	<RTDC_ManageNames>カスタム名前の色</RTDC_ManageNames>

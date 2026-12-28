@@ -60,6 +60,8 @@
 	<RTDC_EnableRainbowDesc>Enable animated rainbow text status effect.</RTDC_EnableRainbowDesc>
 	<RTDC_EnableBW>Black &amp; White Effect</RTDC_EnableBW>
 	<RTDC_EnableBWDesc>Enable black and white text status effect.</RTDC_EnableBWDesc>
+	<RTDC_RespectForeignRichText>Respect foreign rich text</RTDC_RespectForeignRichText>
+	<RTDC_RespectForeignRichTextDesc>Coexist with other dialogue colorizer mods: well-formed color tags already present in overlay dialogue are kept as-is instead of stripped and re-colored, and our keyword coloring is skipped on those lines. Only broken tag remnants are cleaned. Off by default.</RTDC_RespectForeignRichTextDesc>
 	<RTDC_DrinkSoup>drank the clear soup and text returned to normal.</RTDC_DrinkSoup>
 	<RTDC_DataManage>Data Management</RTDC_DataManage>
 	<RTDC_ManageNames>Custom Name Colors</RTDC_ManageNames>

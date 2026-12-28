@@ -132,6 +132,12 @@ public bool showDirectionalArrow = true;
         public bool enableRainbowEffect = true;
         public bool enableBlackWhiteEffect = true;
 
+        // v1.2.12: coexistence with other dialogue colorizers (e.g. RimTalk-显示优化). When ON and the
+        // speaker has no speech effect, dialogue text that already contains OUR-well-formed foreign
+        // rich tags is kept as-is (only broken remnants sanitized) instead of being stripped and
+        // re-colored by our keyword rules. Default OFF = the old always-normalize behaviour.
+        public bool respectForeignRichText = false;
+
         // v1.2.08: perf diagnostics — logs [RTDC Perf] lines (KB/frame, GC counts, memo hit rates) every 5s.
         public bool debugGcMonitor = false;
 
@@ -297,6 +303,7 @@ public bool showDirectionalArrow = true;
             Scribe_Values.Look(ref enableRainbowEffect, "enableRainbowEffect", true);
             Scribe_Values.Look(ref enableBlackWhiteEffect, "enableBlackWhiteEffect", true);
             Scribe_Values.Look(ref debugGcMonitor, "debugGcMonitor", false);
+            Scribe_Values.Look(ref respectForeignRichText, "respectForeignRichText", false);
 
             if (Scribe.mode == LoadSaveMode.PostLoadInit) RebuildCache();
         }
@@ -2362,6 +2369,12 @@ public bool showDirectionalArrow = true;
                 "RTDC_EnableRainbow".Translate(), ref settings.enableRainbowEffect, "RTDC_EnableRainbowDesc".Translate(),
                 "RTDC_EnableBW".Translate(), ref settings.enableBlackWhiteEffect, "RTDC_EnableBWDesc".Translate());
 
+            // v1.2.12: coexistence switch for foreign dialogue colorizers, grouped with coloring.
+            bool respectFake = false;
+            DrawTwoColumnCheckbox(listing,
+                "RTDC_RespectForeignRichText".Translate(), ref settings.respectForeignRichText, "RTDC_RespectForeignRichTextDesc".Translate(),
+                null, ref respectFake, null);
+
             listing.GapLine(6f);
             listing.Label("<b>" + "RTDC_BracketStyleSettings".Translate() + "</b>");
             listing.Label("RTDC_BracketStyleDesc".Translate());
@@ -3686,14 +3699,36 @@ public bool showDirectionalArrow = true;
                                     // v1.2.06: after stripping whole tags, ALSO remove broken remnants
                                     // (dangling "<color=#0555FF", orphan "0555FFF>") so half-tags can't
                                     // leak as visible hex text through any downstream path.
-                                    string plainDialogue = dialogue.IndexOf('<') >= 0
-                                        ? DynamicColorMod.SanitizeBrokenTags(DynamicColorMod.StripTagsCached(dialogue))
-                                        : DynamicColorMod.SanitizeBrokenTags(dialogue);
+                                    // v1.2.12 coexistence mode: when "respect foreign rich text" is ON and
+                                    // this is a plain row whose text already carries well-formed rich tags
+                                    // (written by another colorizer), keep them — only sanitize broken
+                                    // remnants and skip our keyword re-coloring, which would wrap tags in
+                                    // nested <color> whose inner value wins (white-on-color collisions).
+                                    // Effect rows are unaffected: rainbow/B&W are covering visuals that
+                                    // legitimately replace everything.
+                                    bool foreignKept = false;
+                                    string plainDialogue;
+                                    if (effColor == 0 && DynamicColorMod.settings.respectForeignRichText
+                                        && (dialogue.Contains("<color=") || dialogue.Contains("<b>") || dialogue.Contains("<i>")))
+                                    {
+                                        plainDialogue = DynamicColorMod.SanitizeBrokenTags(dialogue);
+                                        foreignKept = true;
+                                    }
+                                    else if (dialogue.IndexOf('<') >= 0)
+                                    {
+                                        plainDialogue = DynamicColorMod.SanitizeBrokenTags(DynamicColorMod.StripTagsCached(dialogue));
+                                    }
+                                    else
+                                    {
+                                        plainDialogue = DynamicColorMod.SanitizeBrokenTags(dialogue);
+                                    }
                                     // v1.2.12: effect rows render DIRECTLY (both renderers self-throttle
                                     // and need no pawn context); only plain rows go through the memoized
-                                    // keyword pipeline.
+                                    // keyword pipeline. In coexistence mode plain rows keep foreign tags
+                                    // verbatim (sanitize is idempotent, so steady rows hit the memo again).
                                     if (effColor == 1) colorizedDialogue = DynamicColorMod.GenerateRainbowText(plainDialogue);
                                     else if (effColor == 2) colorizedDialogue = DynamicColorMod.GenerateBlackWhiteText(plainDialogue);
+                                    else if (foreignKept) colorizedDialogue = plainDialogue;
                                     else colorizedDialogue = DynamicColorMod.ColorizeStringCached(plainDialogue);
                                     if (colorizedDialogue != dialogue)
                                     {
