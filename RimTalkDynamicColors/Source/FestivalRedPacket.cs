@@ -400,11 +400,12 @@ namespace Maiya.FestivalRedPacket
 
         static FestivalRedPacketManager()
         {
-            TopLevelFields = MakeFieldSet("version", "quantityOptions", "events");
+            TopLevelFields = MakeFieldSet("version", "quantityOptions", "rewards", "events");
             QuantityFields = MakeFieldSet("amount", "weight");
             EventFields = MakeFieldSet(
                 "id", "dates", "title_zh", "body_zh", "dropLine_zh",
-                "title_en", "body_en", "dropLine_en", "rewards");
+                "title_en", "body_en", "dropLine_en", "letterOnly",
+                "quantityOptions", "rewards");
             RewardFields = MakeFieldSet("thingDef", "weight");
         }
 
@@ -847,6 +848,36 @@ namespace Maiya.FestivalRedPacket
             out string sendSummary)
         {
             sendSummary = "";
+            if (eventConfig.letterOnly)
+            {
+                string letterTitle;
+                string letterBody;
+                string unusedDropLine;
+                GetEventText(eventConfig, out letterTitle, out letterBody, out unusedDropLine);
+                if (string.IsNullOrEmpty(letterTitle) || string.IsNullOrEmpty(letterBody))
+                {
+                    WarnOnce("事件 " + eventConfig.id + " 的标题或正文为空，跳过本次发放。");
+                    return ReportPending(self, today, modName, "notext", "标题或正文为空");
+                }
+                try
+                {
+                    Find.LetterStack.ReceiveLetter(
+                        letterTitle,
+                        letterBody,
+                        LetterDefOf.NeutralEvent,
+                        (LookTargets)null);
+                }
+                catch (Exception ex)
+                {
+                    WarnOnce("发送节日提醒信件失败，稍后重试: " + ex.Message);
+                    return ReportPending(self, today, modName, "letterex", "发送节日提醒信件失败");
+                }
+                FestivalRedPacketReflection.MarkAllComponents(components, today, modName);
+                sendSummary = "仅发送普通提醒，无空投，已同步 " +
+                    components.Count.ToString(CultureInfo.InvariantCulture) + " 个模组组件";
+                return true;
+            }
+
             Map map = FindPrimaryColonyMap();
             if (map == null)
             {
@@ -884,7 +915,7 @@ namespace Maiya.FestivalRedPacket
                 WarnOnce("事件 " + eventConfig.id + " 没有可用奖励物品，跳过本次发放。");
                 return ReportPending(self, today, modName, "noreward", "没有可用奖励物品");
             }
-            int amount = PickWeightedQuantity(activeConfig.quantityOptions);
+            int amount = PickWeightedQuantity(eventConfig.quantityOptions);
             if (amount <= 0)
             {
                 WarnOnce("数量权重配置没有有效条目，跳过本次发放。");
@@ -1151,6 +1182,7 @@ namespace Maiya.FestivalRedPacket
             FestivalRedPacketConfig config = new FestivalRedPacketConfig();
             config.version = 1;
             config.quantityOptions = BuildDefaultQuantityOptions();
+            config.rewards = BuildDefaultRewards();
             config.events = BuildDefaultEvents();
             return config;
         }
@@ -1158,10 +1190,43 @@ namespace Maiya.FestivalRedPacket
         private static List<QuantityEntry> BuildDefaultQuantityOptions()
         {
             List<QuantityEntry> options = new List<QuantityEntry>();
+            options.Add(new QuantityEntry { amount = 66, weight = 60f });
+            options.Add(new QuantityEntry { amount = 88, weight = 30f });
+            options.Add(new QuantityEntry { amount = 99, weight = 10f });
+            return options;
+        }
+
+        private static List<QuantityEntry> BuildBigQuantityOptions()
+        {
+            List<QuantityEntry> options = new List<QuantityEntry>();
             options.Add(new QuantityEntry { amount = 666, weight = 60f });
             options.Add(new QuantityEntry { amount = 888, weight = 30f });
             options.Add(new QuantityEntry { amount = 2027, weight = 10f });
             return options;
+        }
+
+        private static List<QuantityEntry> BuildFixedQuantityOptions(int amount)
+        {
+            List<QuantityEntry> options = new List<QuantityEntry>();
+            options.Add(new QuantityEntry { amount = amount, weight = 100f });
+            return options;
+        }
+
+        private static List<QuantityEntry> CloneQuantityOptions(List<QuantityEntry> source)
+        {
+            List<QuantityEntry> copy = new List<QuantityEntry>();
+            if (source != null)
+            {
+                for (int i = 0; i < source.Count; i++)
+                {
+                    QuantityEntry entry = source[i];
+                    if (entry != null)
+                    {
+                        copy.Add(new QuantityEntry { amount = entry.amount, weight = entry.weight });
+                    }
+                }
+            }
+            return copy;
         }
 
         private static List<FestivalRedPacketEventConfig> BuildDefaultEvents()
@@ -1180,6 +1245,8 @@ namespace Maiya.FestivalRedPacket
             newYear.title_en = "";
             newYear.body_en = "";
             newYear.dropLine_en = "";
+            newYear.letterOnly = false;
+            newYear.quantityOptions = BuildBigQuantityOptions();
             newYear.rewards = BuildDefaultRewards();
             events.Add(newYear);
 
@@ -1200,6 +1267,8 @@ namespace Maiya.FestivalRedPacket
             spring.title_en = "";
             spring.body_en = "";
             spring.dropLine_en = "";
+            spring.letterOnly = false;
+            spring.quantityOptions = BuildDefaultQuantityOptions();
             spring.rewards = BuildDefaultRewards();
             events.Add(spring);
             return events;
@@ -1323,22 +1392,40 @@ namespace Maiya.FestivalRedPacket
                 quantities = ParseQuantityOptions(quantityValue);
                 if (quantities.Count == 0)
                 {
-                    WarnOnce("quantityOptions 没有有效条目，使用默认数量权重 666/888/2027 = 60/30/10");
+                    WarnOnce("quantityOptions 没有有效条目，使用默认数量权重 66/88/99 = 60/30/10");
                     quantities = BuildDefaultQuantityOptions();
                 }
             }
             else
             {
-                WarnOnce("quantityOptions 缺失，使用默认数量权重 666/888/2027 = 60/30/10");
+                WarnOnce("quantityOptions 缺失，使用默认数量权重 66/88/99 = 60/30/10");
                 quantities = BuildDefaultQuantityOptions();
             }
             config.quantityOptions = quantities;
+
+            object defaultRewardsValue;
+            List<RewardEntry> defaultRewards = new List<RewardEntry>();
+            if (root.TryGetValue("rewards", out defaultRewardsValue))
+            {
+                defaultRewards = ParseRewards(defaultRewardsValue, "配置");
+                if (defaultRewards.Count == 0)
+                {
+                    WarnOnce("rewards 没有有效条目，使用默认奖励物品");
+                    defaultRewards = BuildDefaultRewards();
+                }
+            }
+            else
+            {
+                WarnOnce("rewards 缺失，使用默认奖励物品");
+                defaultRewards = BuildDefaultRewards();
+            }
+            config.rewards = defaultRewards;
 
             object eventsValue;
             List<FestivalRedPacketEventConfig> events = new List<FestivalRedPacketEventConfig>();
             if (root.TryGetValue("events", out eventsValue))
             {
-                events = ParseEvents(eventsValue);
+                events = ParseEvents(eventsValue, quantities, defaultRewards);
                 if (events.Count == 0)
                 {
                     WarnOnce("events 没有有效条目，使用默认节日事件");
@@ -1393,7 +1480,10 @@ namespace Maiya.FestivalRedPacket
             return result;
         }
 
-        private static List<FestivalRedPacketEventConfig> ParseEvents(object value)
+        private static List<FestivalRedPacketEventConfig> ParseEvents(
+            object value,
+            List<QuantityEntry> defaultQuantities,
+            List<RewardEntry> defaultRewards)
         {
             List<FestivalRedPacketEventConfig> result = new List<FestivalRedPacketEventConfig>();
             List<object> array = value as List<object>;
@@ -1448,6 +1538,19 @@ namespace Maiya.FestivalRedPacket
                 }
                 eventConfig.dates = dates;
 
+                object letterOnlyValue;
+                if (item.TryGetValue("letterOnly", out letterOnlyValue))
+                {
+                    if (letterOnlyValue is bool)
+                    {
+                        eventConfig.letterOnly = (bool)letterOnlyValue;
+                    }
+                    else
+                    {
+                        WarnOnce("事件 " + id + " 的 letterOnly 不是布尔值，按 false 处理");
+                    }
+                }
+
                 if (!ReadRequiredText(item, "title_zh", id, fallback != null ? fallback.title_zh : null, out eventConfig.title_zh))
                 {
                     continue;
@@ -1456,7 +1559,11 @@ namespace Maiya.FestivalRedPacket
                 {
                     continue;
                 }
-                if (!ReadDropLineText(item, "dropLine_zh", id, fallback != null ? fallback.dropLine_zh : null, out eventConfig.dropLine_zh))
+                if (eventConfig.letterOnly)
+                {
+                    eventConfig.dropLine_zh = ReadOptionalText(item, "dropLine_zh", id);
+                }
+                else if (!ReadDropLineText(item, "dropLine_zh", id, fallback != null ? fallback.dropLine_zh : null, out eventConfig.dropLine_zh))
                 {
                     continue;
                 }
@@ -1465,6 +1572,23 @@ namespace Maiya.FestivalRedPacket
                 eventConfig.body_en = ReadOptionalText(item, "body_en", id);
                 eventConfig.dropLine_en = ReadOptionalText(item, "dropLine_en", id);
 
+                object eventQuantityValue;
+                List<QuantityEntry> eventQuantities = new List<QuantityEntry>();
+                if (item.TryGetValue("quantityOptions", out eventQuantityValue))
+                {
+                    eventQuantities = ParseQuantityOptions(eventQuantityValue);
+                    if (eventQuantities.Count == 0)
+                    {
+                        WarnOnce("事件 " + id + " 的 quantityOptions 没有有效条目，沿用默认数量池");
+                        eventQuantities = CloneQuantityOptions(defaultQuantities);
+                    }
+                }
+                else
+                {
+                    eventQuantities = CloneQuantityOptions(defaultQuantities);
+                }
+                eventConfig.quantityOptions = eventQuantities;
+
                 object rewardsValue;
                 List<RewardEntry> rewards = new List<RewardEntry>();
                 if (item.TryGetValue("rewards", out rewardsValue))
@@ -1472,14 +1596,13 @@ namespace Maiya.FestivalRedPacket
                     rewards = ParseRewards(rewardsValue, id);
                     if (rewards.Count == 0)
                     {
-                        WarnOnce("事件 " + id + " 的 rewards 没有有效条目，使用默认奖励物品");
-                        rewards = fallback != null ? CloneRewards(fallback.rewards) : BuildDefaultRewards();
+                        WarnOnce("事件 " + id + " 的 rewards 没有有效条目，使用默认奖励物品池");
+                        rewards = CloneRewards(defaultRewards);
                     }
                 }
                 else
                 {
-                    WarnOnce("事件 " + id + " 缺少 rewards，使用默认奖励物品");
-                    rewards = fallback != null ? CloneRewards(fallback.rewards) : BuildDefaultRewards();
+                    rewards = CloneRewards(defaultRewards);
                 }
                 eventConfig.rewards = rewards;
 
@@ -1728,6 +1851,8 @@ namespace Maiya.FestivalRedPacket
         public string title_en = "";
         public string body_en = "";
         public string dropLine_en = "";
+        public bool letterOnly = false;
+        public List<QuantityEntry> quantityOptions = new List<QuantityEntry>();
         public List<RewardEntry> rewards = new List<RewardEntry>();
     }
 
@@ -1735,6 +1860,7 @@ namespace Maiya.FestivalRedPacket
     {
         public int version = 1;
         public List<QuantityEntry> quantityOptions = new List<QuantityEntry>();
+        public List<RewardEntry> rewards = new List<RewardEntry>();
         public List<FestivalRedPacketEventConfig> events = new List<FestivalRedPacketEventConfig>();
 
         public FestivalRedPacketEventConfig FindEventForDate(string date)
