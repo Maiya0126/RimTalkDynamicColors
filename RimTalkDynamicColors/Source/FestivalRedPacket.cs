@@ -369,6 +369,81 @@ namespace Maiya.FestivalRedPacket
         }
     }
 
+    public class ChoiceLetter_FestivalRedPacket : ChoiceLetter
+    {
+        public string eventId = "";
+        public string thingDefName = "";
+        public int amount;
+        public float referenceValue;
+        public string senderMod = "";
+        public string eventDate = "";
+
+        public override bool CanDismissWithRightClick
+        {
+            get { return false; }
+        }
+
+        public override void ExposeData()
+        {
+            base.ExposeData();
+            Scribe_Values.Look(ref eventId, "festivalRedPacketEventId", "");
+            Scribe_Values.Look(ref thingDefName, "festivalRedPacketThingDefName", "");
+            Scribe_Values.Look(ref amount, "festivalRedPacketAmount", 0);
+            Scribe_Values.Look(ref referenceValue, "festivalRedPacketReferenceValue", 0f);
+            Scribe_Values.Look(ref senderMod, "festivalRedPacketSenderMod", "");
+            Scribe_Values.Look(ref eventDate, "festivalRedPacketEventDate", "");
+        }
+
+        public override IEnumerable<DiaOption> Choices
+        {
+            get
+            {
+                if (ArchivedOnly)
+                {
+                    yield return Option_Close;
+                    yield break;
+                }
+
+                DiaOption accept = new DiaOption("AcceptButton".Translate());
+                string blockReason = FestivalRedPacketManager.GetChoiceLetterAcceptBlockReason(this);
+                if (!string.IsNullOrEmpty(blockReason))
+                {
+                    accept.Disable(blockReason);
+                }
+                else
+                {
+                    accept.action = delegate
+                    {
+                        if (FestivalRedPacketManager.TryAcceptChoiceLetter(this))
+                        {
+                            Find.LetterStack.RemoveLetter(this);
+                        }
+                    };
+                    accept.resolveTree = true;
+                }
+                yield return accept;
+
+                DiaOption reject = new DiaOption("RejectLetter".Translate());
+                reject.action = delegate
+                {
+                    FestivalRedPacketManager.RejectChoiceLetter(this);
+                    Find.LetterStack.RemoveLetter(this);
+                };
+                reject.resolveTree = true;
+                yield return reject;
+            }
+        }
+    }
+
+    [StaticConstructorOnStartup]
+    internal static class FestivalRedPacketStartup
+    {
+        static FestivalRedPacketStartup()
+        {
+            FestivalRedPacketManager.EnsureChoiceLetterDefRegistered();
+        }
+    }
+
     internal static class FestivalRedPacketManager
     {
         private const string ConfigUrl =
@@ -376,6 +451,8 @@ namespace Maiya.FestivalRedPacket
         private const string CacheFileName = "Maiya_FestivalRedPacket_Config.json";
         private const double FetchWaitSeconds = 8.0;
         private const string LogPrefix = "[FestivalRedPacket] ";
+        private const string ChoiceLetterDefNamePrefix = "Maiya_FestivalRedPacket_ChoiceLetter_";
+        private static readonly string ChoiceLetterDefName = BuildChoiceLetterDefName();
 
         private sealed class FetchState
         {
@@ -406,7 +483,7 @@ namespace Maiya.FestivalRedPacket
                 "id", "dates", "title_zh", "body_zh", "dropLine_zh",
                 "title_en", "body_en", "dropLine_en", "letterOnly",
                 "quantityOptions", "rewards");
-            RewardFields = MakeFieldSet("thingDef", "weight");
+            RewardFields = MakeFieldSet("thingDef", "weight", "quantityOptions");
         }
 
         private static HashSet<string> MakeFieldSet(params string[] fields)
@@ -878,14 +955,218 @@ namespace Maiya.FestivalRedPacket
                 return true;
             }
 
+            RewardEntry reward = PickWeightedReward(eventConfig.rewards);
+            if (reward == null || reward.def == null)
+            {
+                WarnOnce("事件 " + eventConfig.id + " 没有可用奖励物品，跳过本次发放。");
+                return ReportPending(self, today, modName, "noreward", "没有可用奖励物品");
+            }
+            List<QuantityEntry> quantityOptions = ChooseQuantityOptions(eventConfig, reward);
+            int amount = PickWeightedQuantity(quantityOptions);
+            if (amount <= 0)
+            {
+                WarnOnce("数量权重配置没有有效条目，跳过本次发放。");
+                return ReportPending(self, today, modName, "noamount", "数量权重没有有效条目");
+            }
+
+            string title;
+            string body;
+            string dropLine;
+            GetEventText(eventConfig, out title, out body, out dropLine);
+            if (string.IsNullOrEmpty(title) || string.IsNullOrEmpty(body))
+            {
+                WarnOnce("事件 " + eventConfig.id + " 的标题或正文为空，跳过本次发放。");
+                return ReportPending(self, today, modName, "notext", "标题或正文为空");
+            }
+
+            string itemText = reward.def.LabelCap + " ×" +
+                amount.ToString(CultureInfo.InvariantCulture);
+            float referenceValue = reward.def.BaseMarketValue * amount;
+            if (referenceValue < 0f)
+            {
+                referenceValue = 0f;
+            }
+            string valueText = referenceValue.ToString("0.##", CultureInfo.InvariantCulture);
+            string referenceLine = IsEnglishActive()
+                ? "Estimated value: about " + valueText + " silver."
+                : "参考价值：约" + valueText + "白银。";
+            string tipLine = IsEnglishActive()
+                ? "The drop will only be launched after you accept. If you reject, nothing will be given this time."
+                : "接受后才会空投到殖民地附近，拒绝则本次不发放。";
+            string fullBody = body + "\n\n" + dropLine.Replace("{0}", itemText) +
+                "\n\n" + referenceLine + "\n" + tipLine;
+
+            LetterDef choiceDef = EnsureChoiceLetterDef();
+            if (choiceDef == null)
+            {
+                WarnOnce("选择信件定义不可用，跳过本次发放。");
+                return ReportPending(self, today, modName, "nodef", "选择信件定义不可用");
+            }
+
+            ChoiceLetter choiceLetter;
+            try
+            {
+                choiceLetter = LetterMaker.MakeLetter(title, fullBody, choiceDef);
+            }
+            catch (Exception ex)
+            {
+                WarnOnce("创建选择信件失败，稍后重试: " + ex.Message);
+                return ReportPending(self, today, modName, "letterex", "创建选择信件失败");
+            }
+            ChoiceLetter_FestivalRedPacket letter = choiceLetter as ChoiceLetter_FestivalRedPacket;
+            if (letter == null)
+            {
+                WarnOnce("创建选择信件失败：信件类型不匹配。");
+                return ReportPending(self, today, modName, "lettertype", "选择信件类型不匹配");
+            }
+            letter.title = title;
+            letter.eventId = eventConfig.id;
+            letter.thingDefName = reward.thingDef;
+            letter.amount = amount;
+            letter.referenceValue = referenceValue;
+            letter.senderMod = modName;
+            letter.eventDate = today;
+
+            try
+            {
+                Find.LetterStack.ReceiveLetter(letter);
+            }
+            catch (Exception ex)
+            {
+                WarnOnce("发送选择信件失败，稍后重试: " + ex.Message);
+                return ReportPending(self, today, modName, "letterex", "发送选择信件失败");
+            }
+
+            FestivalRedPacketReflection.MarkAllComponents(components, today, modName);
+            sendSummary = "已发送选择信：" + itemText + "，参考价值约" + valueText +
+                "白银，已同步 " +
+                components.Count.ToString(CultureInfo.InvariantCulture) + " 个模组组件";
+            return true;
+        }
+
+        private static string BuildChoiceLetterDefName()
+        {
+            string assemblyName = "Unknown";
+            try
+            {
+                assemblyName = typeof(ChoiceLetter_FestivalRedPacket).Assembly.GetName().Name ?? "Unknown";
+            }
+            catch
+            {
+            }
+            StringBuilder builder = new StringBuilder(ChoiceLetterDefNamePrefix);
+            for (int i = 0; i < assemblyName.Length; i++)
+            {
+                char c = assemblyName[i];
+                builder.Append(char.IsLetterOrDigit(c) ? c : '_');
+            }
+            return builder.ToString();
+        }
+
+        public static void EnsureChoiceLetterDefRegistered()
+        {
+            try
+            {
+                LetterDef existing = DefDatabase<LetterDef>.GetNamedSilentFail(ChoiceLetterDefName);
+                if (existing != null)
+                {
+                    if (existing.letterClass != typeof(ChoiceLetter_FestivalRedPacket))
+                    {
+                        existing.letterClass = typeof(ChoiceLetter_FestivalRedPacket);
+                    }
+                    if (existing.arriveSound == null)
+                    {
+                        existing.arriveSound = SoundDefOf.LetterArrive;
+                    }
+                    return;
+                }
+
+                LetterDef def = new LetterDef();
+                def.defName = ChoiceLetterDefName;
+                def.label = "节日红包";
+                def.letterClass = typeof(ChoiceLetter_FestivalRedPacket);
+                def.arriveSound = SoundDefOf.LetterArrive;
+                def.ResolveDefNameHash();
+                DefDatabase<LetterDef>.Add(def);
+            }
+            catch (Exception ex)
+            {
+                WarnOnce("注册选择信件定义失败: " + ex.Message);
+            }
+        }
+
+        private static LetterDef EnsureChoiceLetterDef()
+        {
+            EnsureChoiceLetterDefRegistered();
+            try
+            {
+                return DefDatabase<LetterDef>.GetNamedSilentFail(ChoiceLetterDefName);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public static string GetChoiceLetterAcceptBlockReason(ChoiceLetter_FestivalRedPacket letter)
+        {
+            if (letter == null)
+            {
+                return "";
+            }
+            if (FindPrimaryColonyMap() == null)
+            {
+                return IsEnglishActive()
+                    ? "No player colony map is available right now."
+                    : "当前没有可用的玩家殖民地地图，暂时无法接受空投。";
+            }
+            if (FindThingDef(letter.thingDefName) == null)
+            {
+                return IsEnglishActive()
+                    ? "The reward item is not available in this game."
+                    : "奖励物品在当前游戏中不存在，无法接受空投。";
+            }
+            if (letter.amount <= 0)
+            {
+                return IsEnglishActive()
+                    ? "The reward amount is invalid."
+                    : "奖励数量无效，无法接受空投。";
+            }
+            return "";
+        }
+
+        public static bool TryAcceptChoiceLetter(ChoiceLetter_FestivalRedPacket letter)
+        {
+            if (letter == null)
+            {
+                return false;
+            }
+            ThingDef def = FindThingDef(letter.thingDefName);
+            if (def == null)
+            {
+                ShowChoiceMessage(
+                    "奖励物品在当前游戏中不存在，无法接受空投。",
+                    "The reward item is not available in this game.");
+                return false;
+            }
+            if (letter.amount <= 0)
+            {
+                ShowChoiceMessage(
+                    "奖励数量无效，无法接受空投。",
+                    "The reward amount is invalid.");
+                return false;
+            }
             Map map = FindPrimaryColonyMap();
             if (map == null)
             {
-                return ReportPending(self, today, modName, "nomap", "没找到玩家主殖民地地图");
+                ShowChoiceMessage(
+                    "当前没有可用的玩家殖民地地图，暂时无法接受空投。",
+                    "No player colony map is available right now.");
+                return false;
             }
 
             IntVec3 dropCell;
-            bool foundDropCell = false;
+            bool foundDropCell;
             try
             {
                 foundDropCell = DropCellFinder.TryFindDropSpotNear(
@@ -900,36 +1181,28 @@ namespace Maiya.FestivalRedPacket
             }
             catch (Exception ex)
             {
-                WarnOnce("查找空投落点时出现异常，稍后重试: " + ex.Message);
-                return ReportPending(self, today, modName, "cellex", "查找空投落点异常");
+                WarnOnce("查找空投落点时出现异常: " + ex.Message);
+                ShowChoiceMessage(
+                    "查找空投落点时出现异常，请稍后再试。",
+                    "Something went wrong while looking for a drop spot. Please try again.");
+                return false;
             }
             if (!foundDropCell)
             {
-                WarnOnce("主殖民地暂时找不到有效室外空投落点，稍后重试。");
-                return ReportPending(self, today, modName, "nodrop", "未找到有效室外空投落点");
-            }
-
-            RewardEntry reward = PickWeightedReward(eventConfig.rewards);
-            if (reward == null || reward.def == null)
-            {
-                WarnOnce("事件 " + eventConfig.id + " 没有可用奖励物品，跳过本次发放。");
-                return ReportPending(self, today, modName, "noreward", "没有可用奖励物品");
-            }
-            int amount = PickWeightedQuantity(eventConfig.quantityOptions);
-            if (amount <= 0)
-            {
-                WarnOnce("数量权重配置没有有效条目，跳过本次发放。");
-                return ReportPending(self, today, modName, "noamount", "数量权重没有有效条目");
+                ShowChoiceMessage(
+                    "主殖民地暂时找不到有效室外空投落点，请稍后再试。",
+                    "No valid outdoor drop spot was found near the colony. Please try again.");
+                return false;
             }
 
             List<Thing> dropThings = new List<Thing>();
             int totalDropped = 0;
-            int stackLimit = Mathf.Max(1, reward.def.stackLimit);
-            int remaining = amount;
+            int stackLimit = Mathf.Max(1, def.stackLimit);
+            int remaining = letter.amount;
             while (remaining > 0)
             {
                 int count = Mathf.Min(remaining, stackLimit);
-                Thing thing = ThingMaker.MakeThing(reward.def, null);
+                Thing thing = ThingMaker.MakeThing(def, null);
                 if (thing == null)
                 {
                     break;
@@ -941,26 +1214,10 @@ namespace Maiya.FestivalRedPacket
             }
             if (dropThings.Count == 0 || totalDropped <= 0)
             {
-                WarnOnce("生成空投物品失败，跳过本次发放。");
-                return ReportPending(self, today, modName, "nothings", "生成空投物品失败");
-            }
-
-            string itemText = reward.def.LabelCap + " ×" +
-                totalDropped.ToString(CultureInfo.InvariantCulture);
-
-            string title;
-            string body;
-            string dropLine;
-            GetEventText(eventConfig, out title, out body, out dropLine);
-            if (string.IsNullOrEmpty(title) || string.IsNullOrEmpty(body))
-            {
-                WarnOnce("事件 " + eventConfig.id + " 的标题或正文为空，跳过本次发放。");
-                return ReportPending(self, today, modName, "notext", "标题或正文为空");
-            }
-            string fullBody = body;
-            if (!string.IsNullOrEmpty(dropLine))
-            {
-                fullBody = body + "\n\n" + dropLine.Replace("{0}", itemText);
+                ShowChoiceMessage(
+                    "生成空投物品失败，请稍后再试。",
+                    "Failed to create the drop items. Please try again.");
+                return false;
             }
 
             try
@@ -976,25 +1233,58 @@ namespace Maiya.FestivalRedPacket
                     true,
                     false,
                     Faction.OfPlayer);
-                Find.LetterStack.ReceiveLetter(
-                    title,
-                    fullBody,
-                    LetterDefOf.PositiveEvent,
-                    new TargetInfo(dropCell, map));
             }
             catch (Exception ex)
             {
-                WarnOnce("投放空投或发送信件失败，稍后重试: " + ex.Message);
-                return ReportPending(self, today, modName, "dropex", "投放空投或发送信件失败");
+                WarnOnce("接受选择信时空投失败: " + ex.Message);
+                ShowChoiceMessage(
+                    "投放空投失败，请稍后再试。",
+                    "Failed to launch the drop. Please try again.");
+                return false;
             }
 
-            FestivalRedPacketReflection.MarkAllComponents(components, today, modName);
-            sendSummary = itemText + "，落点 (" +
+            Log.Message(LogPrefix + "已接受选择信：" + letter.eventDate + "，" +
+                letter.eventId + "，" + def.defName + " ×" +
+                totalDropped.ToString(CultureInfo.InvariantCulture) + "，落点 (" +
                 dropCell.x.ToString(CultureInfo.InvariantCulture) + ", " +
                 dropCell.y.ToString(CultureInfo.InvariantCulture) + ", " +
-                dropCell.z.ToString(CultureInfo.InvariantCulture) + ")，已同步 " +
-                components.Count.ToString(CultureInfo.InvariantCulture) + " 个模组组件";
+                dropCell.z.ToString(CultureInfo.InvariantCulture) + ")");
             return true;
+        }
+
+        public static void RejectChoiceLetter(ChoiceLetter_FestivalRedPacket letter)
+        {
+            if (letter == null)
+            {
+                return;
+            }
+            Log.Message(LogPrefix + "已拒绝选择信：" + letter.eventDate + "，" +
+                letter.eventId + "，" + letter.thingDefName + " ×" +
+                letter.amount.ToString(CultureInfo.InvariantCulture) + "，本次不发放");
+        }
+
+        private static void ShowChoiceMessage(string zh, string en)
+        {
+            Messages.Message(IsEnglishActive() ? en : zh, MessageTypeDefOf.RejectInput, false);
+        }
+
+        private static List<QuantityEntry> ChooseQuantityOptions(
+            FestivalRedPacketEventConfig eventConfig,
+            RewardEntry reward)
+        {
+            if (reward != null && reward.quantityOptions != null && reward.quantityOptions.Count > 0)
+            {
+                return reward.quantityOptions;
+            }
+            if (eventConfig != null && eventConfig.quantityOptions != null && eventConfig.quantityOptions.Count > 0)
+            {
+                return eventConfig.quantityOptions;
+            }
+            if (activeConfig != null && activeConfig.quantityOptions != null && activeConfig.quantityOptions.Count > 0)
+            {
+                return activeConfig.quantityOptions;
+            }
+            return BuildDefaultQuantityOptions();
         }
 
         private static Map FindPrimaryColonyMap()
@@ -1144,7 +1434,7 @@ namespace Maiya.FestivalRedPacket
             }
         }
 
-        private static bool IsEnglishActive()
+        public static bool IsEnglishActive()
         {
             try
             {
@@ -1189,10 +1479,15 @@ namespace Maiya.FestivalRedPacket
 
         private static List<QuantityEntry> BuildDefaultQuantityOptions()
         {
+            return BuildTierQuantityOptions(66, 88, 99);
+        }
+
+        private static List<QuantityEntry> BuildTierQuantityOptions(int low, int middle, int high)
+        {
             List<QuantityEntry> options = new List<QuantityEntry>();
-            options.Add(new QuantityEntry { amount = 66, weight = 60f });
-            options.Add(new QuantityEntry { amount = 88, weight = 30f });
-            options.Add(new QuantityEntry { amount = 99, weight = 10f });
+            options.Add(new QuantityEntry { amount = low, weight = 80f });
+            options.Add(new QuantityEntry { amount = middle, weight = 18f });
+            options.Add(new QuantityEntry { amount = high, weight = 2f });
             return options;
         }
 
@@ -1240,21 +1535,39 @@ namespace Maiya.FestivalRedPacket
                 "Maiya_FestivalRedPacket_NewYear_Body",
                 "2027年到了，麦丫大叔祝大家2027新年快乐。\n\n" +
                 "过去一年辛苦了。新的一年里，愿你的殖民地不缺粮、不缺电，屋子暖和，小人平安，出门遇上的都是好事。今天先把活计放一放，吃顿热饭，和身边的人说声新年好。\n\n" +
-                "红包已经空投到殖民地附近，派人去搬回来就好。");
+                "红包已经准备好了，接受后会空投到殖民地附近。");
             newYear.dropLine_zh = SafeTranslate("Maiya_FestivalRedPacket_DropLine", "本次空投：{0}");
             newYear.title_en = "";
             newYear.body_en = "";
             newYear.dropLine_en = "";
             newYear.letterOnly = false;
-            newYear.quantityOptions = BuildBigQuantityOptions();
-            newYear.rewards = BuildDefaultRewards();
+            newYear.quantityOptions = BuildDefaultQuantityOptions();
+            newYear.rewards = BuildNewYearRewards();
             events.Add(newYear);
+
+            FestivalRedPacketEventConfig firstDay = new FestivalRedPacketEventConfig();
+            firstDay.id = "spring_d01_2027";
+            firstDay.dates = new List<string>(new string[] { "2027-02-06" });
+            firstDay.title_zh = SafeTranslate("Maiya_FestivalRedPacket_Spring_Title", "新春红包到了");
+            firstDay.body_zh = SafeTranslate(
+                "Maiya_FestivalRedPacket_Spring_Body",
+                "丁未羊年到了，麦丫大叔祝大家2027新年快乐，新春如意。\n\n" +
+                "愿新的一年里，仓里有余粮，家里有灯火，路上少风雨，身边有可靠的人搭把手。走亲访友的事交给来客，先照顾好自家的小人，热热闹闹过个好年。\n\n" +
+                "红包已经准备好了，接受后会空投到殖民地附近。");
+            firstDay.dropLine_zh = SafeTranslate("Maiya_FestivalRedPacket_DropLine", "本次空投：{0}");
+            firstDay.title_en = "";
+            firstDay.body_en = "";
+            firstDay.dropLine_en = "";
+            firstDay.letterOnly = false;
+            firstDay.quantityOptions = BuildDefaultQuantityOptions();
+            firstDay.rewards = BuildFirstDayRewards();
+            events.Add(firstDay);
 
             FestivalRedPacketEventConfig spring = new FestivalRedPacketEventConfig();
             spring.id = "spring_2027";
             spring.dates = new List<string>(new string[]
             {
-                "2027-02-06", "2027-02-07", "2027-02-08", "2027-02-09",
+                "2027-02-07", "2027-02-08", "2027-02-09",
                 "2027-02-10", "2027-02-11", "2027-02-12"
             });
             spring.title_zh = SafeTranslate("Maiya_FestivalRedPacket_Spring_Title", "新春红包到了");
@@ -1262,7 +1575,7 @@ namespace Maiya.FestivalRedPacket
                 "Maiya_FestivalRedPacket_Spring_Body",
                 "丁未羊年到了，麦丫大叔祝大家2027新年快乐，新春如意。\n\n" +
                 "愿新的一年里，仓里有余粮，家里有灯火，路上少风雨，身边有可靠的人搭把手。走亲访友的事交给来客，先照顾好自家的小人，热热闹闹过个好年。\n\n" +
-                "新春红包已经随着空投落下来了，记得派人去收。");
+                "新春红包已经准备好了，接受后会空投到殖民地附近。");
             spring.dropLine_zh = SafeTranslate("Maiya_FestivalRedPacket_DropLine", "本次空投：{0}");
             spring.title_en = "";
             spring.body_en = "";
@@ -1276,21 +1589,37 @@ namespace Maiya.FestivalRedPacket
 
         private static List<RewardEntry> BuildDefaultRewards()
         {
+            return BuildRewardsWithSilverQuantities(BuildTierQuantityOptions(666, 888, 999));
+        }
+
+        private static List<RewardEntry> BuildNewYearRewards()
+        {
+            return BuildRewardsWithSilverQuantities(BuildBigQuantityOptions());
+        }
+
+        private static List<RewardEntry> BuildFirstDayRewards()
+        {
+            return BuildRewardsWithSilverQuantities(BuildFixedQuantityOptions(2027));
+        }
+
+        private static List<RewardEntry> BuildRewardsWithSilverQuantities(List<QuantityEntry> silverOptions)
+        {
             List<RewardEntry> rewards = new List<RewardEntry>();
-            rewards.Add(MakeReward("Silver", 20f));
-            rewards.Add(MakeReward("Gold", 20f));
-            rewards.Add(MakeReward("Jade", 20f));
-            rewards.Add(MakeReward("ComponentIndustrial", 20f));
-            rewards.Add(MakeReward("ComponentSpacer", 20f));
+            rewards.Add(MakeReward("Silver", 20f, CloneQuantityOptions(silverOptions)));
+            rewards.Add(MakeReward("Gold", 20f, BuildTierQuantityOptions(66, 88, 99)));
+            rewards.Add(MakeReward("Jade", 20f, BuildTierQuantityOptions(168, 188, 198)));
+            rewards.Add(MakeReward("ComponentIndustrial", 20f, BuildTierQuantityOptions(18, 26, 30)));
+            rewards.Add(MakeReward("ComponentSpacer", 20f, BuildTierQuantityOptions(2, 3, 5)));
             return rewards;
         }
 
-        private static RewardEntry MakeReward(string defName, float weight)
+        private static RewardEntry MakeReward(string defName, float weight, List<QuantityEntry> quantityOptions)
         {
             RewardEntry entry = new RewardEntry();
             entry.thingDef = defName;
             entry.weight = weight;
             entry.def = FindThingDef(defName);
+            entry.quantityOptions = CloneQuantityOptions(quantityOptions);
             return entry;
         }
 
@@ -1310,7 +1639,8 @@ namespace Maiya.FestivalRedPacket
                     {
                         thingDef = entry.thingDef,
                         weight = entry.weight,
-                        def = entry.def
+                        def = entry.def,
+                        quantityOptions = CloneQuantityOptions(entry.quantityOptions)
                     });
                 }
             }
@@ -1392,13 +1722,13 @@ namespace Maiya.FestivalRedPacket
                 quantities = ParseQuantityOptions(quantityValue);
                 if (quantities.Count == 0)
                 {
-                    WarnOnce("quantityOptions 没有有效条目，使用默认数量权重 66/88/99 = 60/30/10");
+                    WarnOnce("quantityOptions 没有有效条目，使用默认数量权重 66/88/99 = 80/18/2");
                     quantities = BuildDefaultQuantityOptions();
                 }
             }
             else
             {
-                WarnOnce("quantityOptions 缺失，使用默认数量权重 66/88/99 = 60/30/10");
+                WarnOnce("quantityOptions 缺失，使用默认数量权重 66/88/99 = 80/18/2");
                 quantities = BuildDefaultQuantityOptions();
             }
             config.quantityOptions = quantities;
@@ -1733,10 +2063,22 @@ namespace Maiya.FestivalRedPacket
                     WarnOnce("rewards 中的物品 defName 不存在，已跳过: " + defName);
                     continue;
                 }
+                List<QuantityEntry> rewardQuantities = new List<QuantityEntry>();
+                object rewardQuantitiesValue;
+                if (item.TryGetValue("quantityOptions", out rewardQuantitiesValue))
+                {
+                    rewardQuantities = ParseQuantityOptions(rewardQuantitiesValue);
+                    if (rewardQuantities.Count == 0)
+                    {
+                        WarnOnce("rewards 条目 " + defName + " 的 quantityOptions 没有有效条目，回退到事件或顶层数量池");
+                        rewardQuantities = new List<QuantityEntry>();
+                    }
+                }
                 RewardEntry entry = new RewardEntry();
                 entry.thingDef = defName;
                 entry.def = def;
                 entry.weight = weight;
+                entry.quantityOptions = rewardQuantities;
                 result.Add(entry);
             }
             return result;
@@ -1839,6 +2181,7 @@ namespace Maiya.FestivalRedPacket
         public string thingDef = "";
         public float weight;
         public ThingDef def;
+        public List<QuantityEntry> quantityOptions = new List<QuantityEntry>();
     }
 
     internal sealed class FestivalRedPacketEventConfig
