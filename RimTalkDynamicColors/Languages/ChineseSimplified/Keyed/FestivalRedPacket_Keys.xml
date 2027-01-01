@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<LanguageData>
+	<Maiya_FestivalRedPacket_NewYear_Title>元旦红包到了</Maiya_FestivalRedPacket_NewYear_Title>
+	<Maiya_FestivalRedPacket_NewYear_Body>2027年到了，麦丫大叔祝大家2027新年快乐。\n\n过去一年辛苦了。新的一年里，愿你的殖民地不缺粮、不缺电，屋子暖和，小人平安，出门遇上的都是好事。今天先把活计放一放，吃顿热饭，和身边的人说声新年好。\n\n红包已经空投到殖民地附近，派人去搬回来就好。</Maiya_FestivalRedPacket_NewYear_Body>
+	<Maiya_FestivalRedPacket_Spring_Title>新春红包到了</Maiya_FestivalRedPacket_Spring_Title>
+	<Maiya_FestivalRedPacket_Spring_Body>丁未羊年到了，麦丫大叔祝大家2027新年快乐，新春如意。\n\n愿新的一年里，仓里有余粮，家里有灯火，路上少风雨，身边有可靠的人搭把手。走亲访友的事交给来客，先照顾好自家的小人，热热闹闹过个好年。\n\n新春红包已经随着空投落下来了，记得派人去收。</Maiya_FestivalRedPacket_Spring_Body>
+	<Maiya_FestivalRedPacket_DropLine>本次空投：{0}</Maiya_FestivalRedPacket_DropLine>
+</LanguageData>

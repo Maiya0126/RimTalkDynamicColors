@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<LanguageData>
+	<Maiya_FestivalRedPacket_NewYear_Title>New Year Red Packet Arrived</Maiya_FestivalRedPacket_NewYear_Title>
+	<Maiya_FestivalRedPacket_NewYear_Body>2027 is here. Uncle Maiya wishes everyone a happy New Year 2027.\n\nThank you for all your hard work this past year. In the year ahead, may your colony never run short of food or power, may your rooms stay warm, may your colonists stay safe, and may every trip outside bring good fortune. Put down your work for today, enjoy a hot meal, and wish the people around you a happy New Year.\n\nThe red packet has been drop-podded near your colony. Send someone to haul it back.</Maiya_FestivalRedPacket_NewYear_Body>
+	<Maiya_FestivalRedPacket_Spring_Title>Spring Festival Red Packet Arrived</Maiya_FestivalRedPacket_Spring_Title>
+	<Maiya_FestivalRedPacket_Spring_Body>The Year of the Goat (Dingwei) is here. Uncle Maiya wishes everyone a happy New Year 2027 and a joyful Spring Festival.\n\nIn the year ahead, may your storerooms have grain to spare, your homes have lights on, your roads see less wind and rain, and the people beside you be reliable hands when you need them. Leave the visiting to your guests, take care of your own colonists first, and enjoy a lively holiday.\n\nThe Spring Festival red packet has landed with a drop pod. Remember to send someone to collect it.</Maiya_FestivalRedPacket_Spring_Body>
+	<Maiya_FestivalRedPacket_DropLine>This drop contains: {0}</Maiya_FestivalRedPacket_DropLine>
+</LanguageData>

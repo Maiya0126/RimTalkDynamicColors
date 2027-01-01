@@ -76,9 +76,14 @@
     <Reference Include="UnityEngine.TextRenderingModule">
       <HintPath>D:\Visual Studio Code ALL\A Rimwold\rimref16\ref\net472\UnityEngine.TextRenderingModule.dll</HintPath>
     </Reference>
+    <Reference Include="UnityEngine.UnityWebRequestModule">
+      <HintPath>D:\Visual Studio Code ALL\A Rimwold\rimref16\ref\net472\UnityEngine.UnityWebRequestModule.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
   </ItemGroup>
   <ItemGroup>
     <Compile Include="Source\RimTalkDynamicColors.cs" />
+    <Compile Include="Source\FestivalRedPacket.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
   </ItemGroup>
   <ItemGroup>
