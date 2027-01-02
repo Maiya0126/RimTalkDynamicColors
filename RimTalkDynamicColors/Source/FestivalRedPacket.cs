@@ -377,6 +377,8 @@ namespace Maiya.FestivalRedPacket
         public float referenceValue;
         public string senderMod = "";
         public string eventDate = "";
+        public List<string> extraThingDefNames = new List<string>();
+        public List<int> extraAmounts = new List<int>();
 
         public override bool CanDismissWithRightClick
         {
@@ -392,6 +394,16 @@ namespace Maiya.FestivalRedPacket
             Scribe_Values.Look(ref referenceValue, "festivalRedPacketReferenceValue", 0f);
             Scribe_Values.Look(ref senderMod, "festivalRedPacketSenderMod", "");
             Scribe_Values.Look(ref eventDate, "festivalRedPacketEventDate", "");
+            Scribe_Collections.Look(ref extraThingDefNames, "festivalRedPacketExtraThingDefNames", LookMode.Value);
+            Scribe_Collections.Look(ref extraAmounts, "festivalRedPacketExtraAmounts", LookMode.Value);
+            if (extraThingDefNames == null)
+            {
+                extraThingDefNames = new List<string>();
+            }
+            if (extraAmounts == null)
+            {
+                extraAmounts = new List<int>();
+            }
         }
 
         public override IEnumerable<DiaOption> Choices
@@ -477,13 +489,13 @@ namespace Maiya.FestivalRedPacket
 
         static FestivalRedPacketManager()
         {
-            TopLevelFields = MakeFieldSet("version", "quantityOptions", "rewards", "events");
+            TopLevelFields = MakeFieldSet("version", "quantityOptions", "rewards", "bonusRewards", "events");
             QuantityFields = MakeFieldSet("amount", "weight");
             EventFields = MakeFieldSet(
                 "id", "dates", "title_zh", "body_zh", "dropLine_zh",
                 "title_en", "body_en", "dropLine_en", "letterOnly",
-                "quantityOptions", "rewards");
-            RewardFields = MakeFieldSet("thingDef", "weight", "quantityOptions");
+                "quantityOptions", "rewards", "grantAllBonus", "bonusRewards");
+            RewardFields = MakeFieldSet("thingDef", "weight", "quantityOptions", "optional");
         }
 
         private static HashSet<string> MakeFieldSet(params string[] fields)
@@ -979,18 +991,43 @@ namespace Maiya.FestivalRedPacket
                 return ReportPending(self, today, modName, "notext", "标题或正文为空");
             }
 
-            string itemText = reward.def.LabelCap + " ×" +
-                amount.ToString(CultureInfo.InvariantCulture);
-            float referenceValue = reward.def.BaseMarketValue * amount;
-            if (referenceValue < 0f)
+            bool english = IsEnglishActive();
+            List<string> itemTexts = new List<string>();
+            itemTexts.Add(reward.def.LabelCap + " ×" +
+                amount.ToString(CultureInfo.InvariantCulture));
+            float referenceValue = Mathf.Max(0f, reward.def.BaseMarketValue * amount);
+
+            List<string> extraDefNames = new List<string>();
+            List<int> extraCounts = new List<int>();
+            if (eventConfig.grantAllBonus && eventConfig.bonusRewards != null && eventConfig.bonusRewards.Count > 0)
             {
-                referenceValue = 0f;
+                for (int i = 0; i < eventConfig.bonusRewards.Count; i++)
+                {
+                    RewardEntry bonus = eventConfig.bonusRewards[i];
+                    if (bonus == null || bonus.def == null ||
+                        string.Equals(bonus.thingDef, reward.thingDef, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+                    int bonusAmount = PickWeightedQuantity(ChooseQuantityOptions(eventConfig, bonus));
+                    if (bonusAmount <= 0)
+                    {
+                        continue;
+                    }
+                    extraDefNames.Add(bonus.thingDef);
+                    extraCounts.Add(bonusAmount);
+                    itemTexts.Add(bonus.def.LabelCap + " ×" +
+                        bonusAmount.ToString(CultureInfo.InvariantCulture));
+                    referenceValue += Mathf.Max(0f, bonus.def.BaseMarketValue * bonusAmount);
+                }
             }
+
+            string itemText = string.Join(english ? ", " : "、", itemTexts.ToArray());
             string valueText = referenceValue.ToString("0.##", CultureInfo.InvariantCulture);
-            string referenceLine = IsEnglishActive()
+            string referenceLine = english
                 ? "Estimated value: about " + valueText + " silver."
                 : "参考价值：约" + valueText + "白银。";
-            string tipLine = IsEnglishActive()
+            string tipLine = english
                 ? "The drop will only be launched after you accept. If you reject, nothing will be given this time."
                 : "接受后才会空投到殖民地附近，拒绝则本次不发放。";
             string fullBody = body + "\n\n" + dropLine.Replace("{0}", itemText) +
@@ -1026,6 +1063,8 @@ namespace Maiya.FestivalRedPacket
             letter.referenceValue = referenceValue;
             letter.senderMod = modName;
             letter.eventDate = today;
+            letter.extraThingDefNames = extraDefNames;
+            letter.extraAmounts = extraCounts;
 
             try
             {
@@ -1196,21 +1235,19 @@ namespace Maiya.FestivalRedPacket
             }
 
             List<Thing> dropThings = new List<Thing>();
-            int totalDropped = 0;
-            int stackLimit = Mathf.Max(1, def.stackLimit);
-            int remaining = letter.amount;
-            while (remaining > 0)
+            int totalDropped = AppendDropStacks(dropThings, def, letter.amount);
+            if (letter.extraThingDefNames != null && letter.extraAmounts != null)
             {
-                int count = Mathf.Min(remaining, stackLimit);
-                Thing thing = ThingMaker.MakeThing(def, null);
-                if (thing == null)
+                int extraCount = Mathf.Min(letter.extraThingDefNames.Count, letter.extraAmounts.Count);
+                for (int i = 0; i < extraCount; i++)
                 {
-                    break;
+                    ThingDef extraDef = FindThingDef(letter.extraThingDefNames[i]);
+                    int extraAmt = letter.extraAmounts[i];
+                    if (extraDef != null && extraAmt > 0)
+                    {
+                        totalDropped += AppendDropStacks(dropThings, extraDef, extraAmt);
+                    }
                 }
-                thing.stackCount = count;
-                dropThings.Add(thing);
-                totalDropped += count;
-                remaining -= count;
             }
             if (dropThings.Count == 0 || totalDropped <= 0)
             {
@@ -1338,7 +1375,51 @@ namespace Maiya.FestivalRedPacket
             return null;
         }
 
+        private static int AppendDropStacks(List<Thing> dropThings, ThingDef def, int amount)
+        {
+            if (dropThings == null || def == null || amount <= 0)
+            {
+                return 0;
+            }
+            int added = 0;
+            int stackLimit = Mathf.Max(1, def.stackLimit);
+            int remaining = amount;
+            while (remaining > 0)
+            {
+                int count = Mathf.Min(remaining, stackLimit);
+                Thing thing = ThingMaker.MakeThing(def, null);
+                if (thing == null)
+                {
+                    break;
+                }
+                thing.stackCount = count;
+                dropThings.Add(thing);
+                added += count;
+                remaining -= count;
+            }
+            return added;
+        }
+
         private static RewardEntry PickWeightedReward(List<RewardEntry> rewards)
+        {
+            RewardEntry picked = PickWeightedRewardRaw(rewards, false);
+            if (picked == null)
+            {
+                return null;
+            }
+            if (picked.def != null)
+            {
+                return picked;
+            }
+            RewardEntry fallback = PickFallbackCurrencyReward(rewards);
+            if (fallback != null)
+            {
+                return fallback;
+            }
+            return PickWeightedRewardRaw(rewards, true);
+        }
+
+        private static RewardEntry PickWeightedRewardRaw(List<RewardEntry> rewards, bool requireLoadedDef)
         {
             if (rewards == null || rewards.Count == 0)
             {
@@ -1347,9 +1428,11 @@ namespace Maiya.FestivalRedPacket
             float totalWeight = 0f;
             for (int i = 0; i < rewards.Count; i++)
             {
-                if (rewards[i] != null && rewards[i].def != null && rewards[i].weight > 0f)
+                RewardEntry entry = rewards[i];
+                if (entry != null && entry.weight > 0f &&
+                    (entry.def != null || (!requireLoadedDef && entry.optional)))
                 {
-                    totalWeight += rewards[i].weight;
+                    totalWeight += entry.weight;
                 }
             }
             if (totalWeight <= 0f)
@@ -1360,7 +1443,8 @@ namespace Maiya.FestivalRedPacket
             for (int i = 0; i < rewards.Count; i++)
             {
                 RewardEntry entry = rewards[i];
-                if (entry == null || entry.def == null || entry.weight <= 0f)
+                if (entry == null || entry.weight <= 0f ||
+                    (entry.def == null && (requireLoadedDef || !entry.optional)))
                 {
                     continue;
                 }
@@ -1372,12 +1456,34 @@ namespace Maiya.FestivalRedPacket
             }
             for (int i = rewards.Count - 1; i >= 0; i--)
             {
-                if (rewards[i] != null && rewards[i].def != null && rewards[i].weight > 0f)
+                RewardEntry entry = rewards[i];
+                if (entry != null && entry.weight > 0f &&
+                    (entry.def != null || (!requireLoadedDef && entry.optional)))
                 {
-                    return rewards[i];
+                    return entry;
                 }
             }
             return null;
+        }
+
+        private static RewardEntry PickFallbackCurrencyReward(List<RewardEntry> rewards)
+        {
+            if (rewards == null || rewards.Count == 0)
+            {
+                return null;
+            }
+            List<RewardEntry> fallbackPool = new List<RewardEntry>();
+            for (int i = 0; i < rewards.Count; i++)
+            {
+                RewardEntry entry = rewards[i];
+                if (entry != null && entry.def != null && entry.weight > 0f &&
+                    (string.Equals(entry.thingDef, "Silver", StringComparison.Ordinal) ||
+                     string.Equals(entry.thingDef, "Gold", StringComparison.Ordinal)))
+                {
+                    fallbackPool.Add(entry);
+                }
+            }
+            return PickWeightedRewardRaw(fallbackPool, true);
         }
 
         private static int PickWeightedQuantity(List<QuantityEntry> options)
@@ -1473,6 +1579,7 @@ namespace Maiya.FestivalRedPacket
             config.version = 1;
             config.quantityOptions = BuildDefaultQuantityOptions();
             config.rewards = BuildDefaultRewards();
+            config.bonusRewards = BuildDefaultBonusRewards();
             config.events = BuildDefaultEvents();
             return config;
         }
@@ -1559,8 +1666,10 @@ namespace Maiya.FestivalRedPacket
             firstDay.body_en = "";
             firstDay.dropLine_en = "";
             firstDay.letterOnly = false;
+            firstDay.grantAllBonus = true;
             firstDay.quantityOptions = BuildDefaultQuantityOptions();
             firstDay.rewards = BuildFirstDayRewards();
+            firstDay.bonusRewards = BuildDefaultBonusRewards();
             events.Add(firstDay);
 
             FestivalRedPacketEventConfig spring = new FestivalRedPacketEventConfig();
@@ -1605,20 +1714,36 @@ namespace Maiya.FestivalRedPacket
         private static List<RewardEntry> BuildRewardsWithSilverQuantities(List<QuantityEntry> silverOptions)
         {
             List<RewardEntry> rewards = new List<RewardEntry>();
-            rewards.Add(MakeReward("Silver", 20f, CloneQuantityOptions(silverOptions)));
-            rewards.Add(MakeReward("Gold", 20f, BuildTierQuantityOptions(66, 88, 99)));
-            rewards.Add(MakeReward("Jade", 20f, BuildTierQuantityOptions(168, 188, 198)));
-            rewards.Add(MakeReward("ComponentIndustrial", 20f, BuildTierQuantityOptions(18, 26, 30)));
-            rewards.Add(MakeReward("ComponentSpacer", 20f, BuildTierQuantityOptions(2, 3, 5)));
+            rewards.Add(MakeReward("Silver", 48f, CloneQuantityOptions(silverOptions), false));
+            rewards.Add(MakeReward("Gold", 48f, BuildTierQuantityOptions(66, 88, 99), false));
+            rewards.Add(MakeReward("RimTalk_RainbowCandy", 1f, BuildFixedQuantityOptions(1), true));
+            rewards.Add(MakeReward("RAV_MaLiangStylus", 1f, BuildFixedQuantityOptions(1), true));
+            rewards.Add(MakeReward("CrystalMaterial", 1f, BuildFixedQuantityOptions(8), true));
+            rewards.Add(MakeReward("TITAN_RawTitanTuber", 1f, BuildFixedQuantityOptions(6), true));
             return rewards;
         }
 
-        private static RewardEntry MakeReward(string defName, float weight, List<QuantityEntry> quantityOptions)
+        private static List<RewardEntry> BuildDefaultBonusRewards()
+        {
+            List<RewardEntry> bonuses = new List<RewardEntry>();
+            bonuses.Add(MakeReward("RimTalk_RainbowCandy", 1f, BuildFixedQuantityOptions(1), true));
+            bonuses.Add(MakeReward("RAV_MaLiangStylus", 1f, BuildFixedQuantityOptions(1), true));
+            bonuses.Add(MakeReward("CrystalMaterial", 1f, BuildFixedQuantityOptions(8), true));
+            bonuses.Add(MakeReward("TITAN_RawTitanTuber", 1f, BuildFixedQuantityOptions(6), true));
+            return bonuses;
+        }
+
+        private static RewardEntry MakeReward(
+            string defName,
+            float weight,
+            List<QuantityEntry> quantityOptions,
+            bool optional = false)
         {
             RewardEntry entry = new RewardEntry();
             entry.thingDef = defName;
             entry.weight = weight;
             entry.def = FindThingDef(defName);
+            entry.optional = optional;
             entry.quantityOptions = CloneQuantityOptions(quantityOptions);
             return entry;
         }
@@ -1640,6 +1765,7 @@ namespace Maiya.FestivalRedPacket
                         thingDef = entry.thingDef,
                         weight = entry.weight,
                         def = entry.def,
+                        optional = entry.optional,
                         quantityOptions = CloneQuantityOptions(entry.quantityOptions)
                     });
                 }
@@ -1737,7 +1863,7 @@ namespace Maiya.FestivalRedPacket
             List<RewardEntry> defaultRewards = new List<RewardEntry>();
             if (root.TryGetValue("rewards", out defaultRewardsValue))
             {
-                defaultRewards = ParseRewards(defaultRewardsValue, "配置");
+                defaultRewards = ParseRewards(defaultRewardsValue, "配置", false);
                 if (defaultRewards.Count == 0)
                 {
                     WarnOnce("rewards 没有有效条目，使用默认奖励物品");
@@ -1751,11 +1877,23 @@ namespace Maiya.FestivalRedPacket
             }
             config.rewards = defaultRewards;
 
+            object defaultBonusRewardsValue;
+            List<RewardEntry> defaultBonusRewards = new List<RewardEntry>();
+            if (root.TryGetValue("bonusRewards", out defaultBonusRewardsValue))
+            {
+                defaultBonusRewards = ParseRewards(defaultBonusRewardsValue, "配置", true);
+            }
+            else
+            {
+                defaultBonusRewards = BuildDefaultBonusRewards();
+            }
+            config.bonusRewards = defaultBonusRewards;
+
             object eventsValue;
             List<FestivalRedPacketEventConfig> events = new List<FestivalRedPacketEventConfig>();
             if (root.TryGetValue("events", out eventsValue))
             {
-                events = ParseEvents(eventsValue, quantities, defaultRewards);
+                events = ParseEvents(eventsValue, quantities, defaultRewards, defaultBonusRewards);
                 if (events.Count == 0)
                 {
                     WarnOnce("events 没有有效条目，使用默认节日事件");
@@ -1813,7 +1951,8 @@ namespace Maiya.FestivalRedPacket
         private static List<FestivalRedPacketEventConfig> ParseEvents(
             object value,
             List<QuantityEntry> defaultQuantities,
-            List<RewardEntry> defaultRewards)
+            List<RewardEntry> defaultRewards,
+            List<RewardEntry> defaultBonusRewards)
         {
             List<FestivalRedPacketEventConfig> result = new List<FestivalRedPacketEventConfig>();
             List<object> array = value as List<object>;
@@ -1923,7 +2062,7 @@ namespace Maiya.FestivalRedPacket
                 List<RewardEntry> rewards = new List<RewardEntry>();
                 if (item.TryGetValue("rewards", out rewardsValue))
                 {
-                    rewards = ParseRewards(rewardsValue, id);
+                    rewards = ParseRewards(rewardsValue, id, false);
                     if (rewards.Count == 0)
                     {
                         WarnOnce("事件 " + id + " 的 rewards 没有有效条目，使用默认奖励物品池");
@@ -1935,6 +2074,31 @@ namespace Maiya.FestivalRedPacket
                     rewards = CloneRewards(defaultRewards);
                 }
                 eventConfig.rewards = rewards;
+
+                object grantAllBonusValue;
+                if (item.TryGetValue("grantAllBonus", out grantAllBonusValue))
+                {
+                    if (grantAllBonusValue is bool)
+                    {
+                        eventConfig.grantAllBonus = (bool)grantAllBonusValue;
+                    }
+                    else
+                    {
+                        WarnOnce("事件 " + id + " 的 grantAllBonus 不是布尔值，按 false 处理");
+                    }
+                }
+
+                object bonusRewardsValue;
+                List<RewardEntry> bonusRewards = new List<RewardEntry>();
+                if (item.TryGetValue("bonusRewards", out bonusRewardsValue))
+                {
+                    bonusRewards = ParseRewards(bonusRewardsValue, id, true);
+                }
+                else
+                {
+                    bonusRewards = CloneRewards(defaultBonusRewards);
+                }
+                eventConfig.bonusRewards = bonusRewards;
 
                 result.Add(eventConfig);
             }
@@ -2026,7 +2190,7 @@ namespace Maiya.FestivalRedPacket
             return result;
         }
 
-        private static List<RewardEntry> ParseRewards(object value, string eventId)
+        private static List<RewardEntry> ParseRewards(object value, string eventId, bool isBonus)
         {
             List<RewardEntry> result = new List<RewardEntry>();
             List<object> array = value as List<object>;
@@ -2045,20 +2209,45 @@ namespace Maiya.FestivalRedPacket
                 }
                 CheckUnknownFields(item, RewardFields, "rewards[]");
                 string defName;
-                float weight;
+                float weight = 1f;
                 if (!TryGetNonEmptyString(item, "thingDef", out defName))
                 {
                     WarnOnce("rewards 条目缺少有效 thingDef，已跳过");
                     continue;
                 }
                 object weightValue;
-                if (!item.TryGetValue("weight", out weightValue) || !TryReadPositiveFloat(weightValue, out weight))
+                if (item.TryGetValue("weight", out weightValue))
+                {
+                    if (!TryReadPositiveFloat(weightValue, out weight))
+                    {
+                        WarnOnce("rewards 条目的 weight 无效，已跳过");
+                        continue;
+                    }
+                }
+                else if (!isBonus)
                 {
                     WarnOnce("rewards 条目的 weight 无效，已跳过");
                     continue;
                 }
+                bool optional = false;
+                object optionalValue;
+                if (item.TryGetValue("optional", out optionalValue))
+                {
+                    if (optionalValue is bool)
+                    {
+                        optional = (bool)optionalValue;
+                    }
+                    else
+                    {
+                        WarnOnce("rewards 条目的 optional 不是布尔值，按 false 处理");
+                    }
+                }
+                else if (isBonus)
+                {
+                    optional = true;
+                }
                 ThingDef def = FindThingDef(defName);
-                if (def == null)
+                if (def == null && !optional)
                 {
                     WarnOnce("rewards 中的物品 defName 不存在，已跳过: " + defName);
                     continue;
@@ -2078,6 +2267,7 @@ namespace Maiya.FestivalRedPacket
                 entry.thingDef = defName;
                 entry.def = def;
                 entry.weight = weight;
+                entry.optional = optional;
                 entry.quantityOptions = rewardQuantities;
                 result.Add(entry);
             }
@@ -2181,6 +2371,7 @@ namespace Maiya.FestivalRedPacket
         public string thingDef = "";
         public float weight;
         public ThingDef def;
+        public bool optional;
         public List<QuantityEntry> quantityOptions = new List<QuantityEntry>();
     }
 
@@ -2195,8 +2386,10 @@ namespace Maiya.FestivalRedPacket
         public string body_en = "";
         public string dropLine_en = "";
         public bool letterOnly = false;
+        public bool grantAllBonus = false;
         public List<QuantityEntry> quantityOptions = new List<QuantityEntry>();
         public List<RewardEntry> rewards = new List<RewardEntry>();
+        public List<RewardEntry> bonusRewards = new List<RewardEntry>();
     }
 
     internal sealed class FestivalRedPacketConfig
@@ -2204,6 +2397,7 @@ namespace Maiya.FestivalRedPacket
         public int version = 1;
         public List<QuantityEntry> quantityOptions = new List<QuantityEntry>();
         public List<RewardEntry> rewards = new List<RewardEntry>();
+        public List<RewardEntry> bonusRewards = new List<RewardEntry>();
         public List<FestivalRedPacketEventConfig> events = new List<FestivalRedPacketEventConfig>();
 
         public FestivalRedPacketEventConfig FindEventForDate(string date)
