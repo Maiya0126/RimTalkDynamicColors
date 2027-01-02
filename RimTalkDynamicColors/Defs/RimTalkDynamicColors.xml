@@ -220,7 +220,7 @@
        AI 说话经 RimTalk prompt 注入为火星文风格。环缘水可抑制 3 天。 -->
   <TraitDef>
     <defName>RTDC_Shamate</defName>
-    <commonality>0.4</commonality>
+    <commonality>0.1</commonality>
     <conflictingTraits>
       <li>RTDC_Zangai</li>
     </conflictingTraits>
@@ -228,7 +228,7 @@
       <li>
         <label>杀马特</label>
         <degree>0</degree>
-        <commonality>0.4</commonality>
+        <commonality>0.1</commonality>
         <description>此人顶着一头孔雀开屏般的发型，是2008年那场审美风暴最后的守望者。社交+2（发型即气场），智力-2（心思全在打理头发上）。说话自带流光溢彩的火星文（自动获得彩虹之语效果），喝下环缘水能让TA安静三天——但发型不死，风潮不灭。</description>
         <skillGains>
           <Social>2</Social>
@@ -242,7 +242,7 @@
        AI 说话经 prompt 注入为葬爱家族文风。环缘水可抑制 3 天。 -->
   <TraitDef>
     <defName>RTDC_Zangai</defName>
-    <commonality>0.4</commonality>
+    <commonality>0.1</commonality>
     <conflictingTraits>
       <li>RTDC_Shamate</li>
     </conflictingTraits>
@@ -250,7 +250,7 @@
       <li>
         <label>葬爱家族</label>
         <degree>0</degree>
-        <commonality>0.4</commonality>
+        <commonality>0.1</commonality>
         <description>此人眼里常含泪水，忧伤比头发丝还多。艺术+2（伤感即灵感），精神崩溃临界点提高少许（更容易emo，哭完这一场，生活还得继续）。说话自带黑白分明的忧郁（自动获得黑白药丸效果），喝下环缘水能让TA安静三天——但请理解，不是TA想忧伤，是忧伤选中了TA。</description>
         <skillGains>
           <Artistic>2</Artistic>

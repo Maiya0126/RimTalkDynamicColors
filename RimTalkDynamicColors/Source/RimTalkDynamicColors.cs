@@ -718,7 +718,7 @@ public bool showDirectionalArrow = true;
         }
 
         private static Dictionary<string, RainbowCacheEntry> _rainbowCache = new Dictionary<string, RainbowCacheEntry>();
-        private const float RainbowCacheUpdateInterval = 0.05f;
+        internal const float RainbowCacheUpdateInterval = 0.05f;
 
         private static List<float> _cachedRowHeights = new List<float>();
         private static List<float> _cachedRowYPositions = new List<float>();
@@ -1524,7 +1524,7 @@ public bool showDirectionalArrow = true;
         // rainbow, with a lazier 200ms refresh (~5 fps feel is plenty for a slow ripple; allocation
         // is 1/4 of the rainbow's).
         private static Dictionary<string, RainbowCacheEntry> _bwCache = new Dictionary<string, RainbowCacheEntry>();
-        private const float BlackWhiteCacheUpdateInterval = 0.2f;
+        internal const float BlackWhiteCacheUpdateInterval = 0.2f;
 
         public static string GenerateBlackWhiteText(string input)
         {
@@ -1540,18 +1540,33 @@ public bool showDirectionalArrow = true;
             StringBuilder sb = new StringBuilder();
             float t = currentTime * 3f;                       // wave phase (rad/s)
             const float phaseStep = 0.55f;                    // inter-char phase shift (char spacing)
+            const int groupSize = 2;                          // v1.2.12: chars per <color> tag (was 1) — halves the tag count 1.7's IMGUI must re-parse every tick
             int cleanCharIndex = 0;
-            for (int i = 0; i < input.Length; i++)
+            int groupCount = 0;
+            for (int i = 0; i < input.Length; )
             {
                 char c = input[i];
-                if (c == '<') { int closeIndex = input.IndexOf('>', i); if (closeIndex != -1) { sb.Append(input.Substring(i, closeIndex - i + 1)); i = closeIndex; continue; } }
-                if (char.IsWhiteSpace(c)) { sb.Append(c); continue; }
+                if (c == '<') { int closeIndex = input.IndexOf('>', i); if (closeIndex != -1) { sb.Append(input.Substring(i, closeIndex - i + 1)); i = closeIndex + 1; continue; } }
+                if (char.IsWhiteSpace(c)) { sb.Append(c); i++; continue; }
+                // collect up to groupSize renderable chars into ONE color run
+                int start = i;
+                int chars = 0;
+                while (i < input.Length && chars < groupSize)
+                {
+                    char g = input[i];
+                    if (chars > 0 && (g == '<' || char.IsWhiteSpace(g))) break;
+                    i++; chars++;
+                }
                 float wave = 0.5f + 0.5f * Mathf.Sin(cleanCharIndex * phaseStep - t);
                 int gray = (int)(102f + (255f - 102f) * wave); // 0x66 .. 0xFF
                 string hex = GrayHex(gray);
-                if (cleanCharIndex % 2 == 0) sb.Append($"<b><color=#{hex}{hex}{hex}>{c}</color></b>");
-                else sb.Append($"<color=#{hex}{hex}{hex}>{c}</color>");
-                cleanCharIndex++;
+                if (groupCount % 2 == 0) sb.Append("<b><color=#").Append(hex).Append(hex).Append(hex).Append('>');
+                else sb.Append("<color=#").Append(hex).Append(hex).Append(hex).Append('>');
+                sb.Append(input, start, chars);
+                if (groupCount % 2 == 0) sb.Append("</color></b>");
+                else sb.Append("</color>");
+                cleanCharIndex += chars;
+                groupCount++;
             }
             string result = sb.ToString();
             _bwCache[cacheKey] = new RainbowCacheEntry { cachedText = result, lastUpdateTime = currentTime };
@@ -3103,6 +3118,7 @@ public bool showDirectionalArrow = true;
             public float RowWidth;
             public int TimeBucket;
             public int LastEffect;          // v1.2.10: speech-effect kind applied to this row (0/1/2) — effects live OUTSIDE the fingerprint
+            public int LastEffBucket;       // v1.2.12: animation bucket for effect rows (rainbow 50ms / B&W 200ms) — skip whole row between ticks
             public OverlayDirectionInfo CachedDirection;
         }
         private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<object, RowState> _rowStateCwt =
@@ -3428,6 +3444,14 @@ public bool showDirectionalArrow = true;
                             int p2Effect = DynamicColorMod.settings.enableChatColoring
                                 ? DynamicColorMod.GetSpeechEffectKind(speakerProbe)
                                 : 0;
+                            // v1.2.12 perf: effect rows DO short-circuit within their animation tick
+                            // window (rainbow 50ms / B&W 200ms). Previously they re-ran the whole row
+                            // pipeline every frame — the reported "1fps with 葬爱家族" on RimWorld 1.7,
+                            // whose IMGUI re-layouts rich text far more expensively than 1.6.
+                            int p2EffBucket = p2Effect == 0 ? 0
+                                : (int)(Time.unscaledTime / (p2Effect == 1
+                                    ? DynamicColorMod.RainbowCacheUpdateInterval
+                                    : DynamicColorMod.BlackWhiteCacheUpdateInterval));
                             RowState rs;
                             if (!_rowStateCwt.TryGetValue(msg, out rs))
                             {
@@ -3442,7 +3466,8 @@ public bool showDirectionalArrow = true;
                                 && rs.FontSize == GetOverlayFontSize()
                                 && rs.RowWidth == inRect.width
                                 && rs.TimeBucket == p2Bucket
-                                && p2Effect == rs.LastEffect && p2Effect == 0) // v1.2.11: rainbow AND B&W wave are animated -> never short-circuit
+                                && p2Effect == rs.LastEffect
+                                && (p2Effect == 0 || p2EffBucket == rs.LastEffBucket)) // v1.2.12: animated rows now skip between their animation ticks
                             {
                                 // STABLE ROW: re-publish the cached direction entry (the FrameDirections
                                 // map is cleared per frame) and skip the whole recompute.
@@ -4049,6 +4074,7 @@ else
                             rs.LastEffect = DynamicColorMod.settings.enableChatColoring
                                 ? DynamicColorMod.GetSpeechEffectKind(speaker)   // resolved speaker, not the probe (probe may be null)
                                 : 0;
+                            rs.LastEffBucket = p2EffBucket;
                             rs.Valid = true;
                         }
 
